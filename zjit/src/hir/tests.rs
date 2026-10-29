@@ -6336,7 +6336,7 @@ pub(crate) mod hir_build_tests {
           v11:NilClass = Const Value(nil)
           Jump bb3(v8, v9, v10, v11)
         bb3(v13:BasicObject, v14:BasicObject, v15:NilClass, v16:NilClass):
-          v22:ArrayExact = GuardType v14, ArrayExact
+          v22:Array = ExpandArrayToAry v14
           v23:CInt64 = ArrayLength v22
           v24:CInt64[1] = Const CInt64(1)
           v25:BasicObject = ArrayArefChecked v22, v24, v23
@@ -6345,6 +6345,44 @@ pub(crate) mod hir_build_tests {
           PatchPoint NoEPEscape(test)
           CheckInterrupts
           Return v14
+        ");
+    }
+
+    #[test]
+    fn test_expandarray_static_nil() {
+        eval(r#"
+            def test
+              a, b = nil
+              [a, b]
+            end
+        "#);
+        assert_contains_opcode("test", YARVINSN_expandarray);
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:3:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:NilClass = Const Value(nil)
+          v3:NilClass = Const Value(nil)
+          Jump bb3(v1, v2, v3)
+        bb2():
+          EntryPoint JIT(0)
+          v6:BasicObject = LoadArg :self@0
+          v7:NilClass = Const Value(nil)
+          v8:NilClass = Const Value(nil)
+          Jump bb3(v6, v7, v8)
+        bb3(v10:BasicObject, v11:NilClass, v12:NilClass):
+          v16:NilClass = Const Value(nil)
+          PatchPoint MethodRedefined(NilClass@0x1000, to_ary@0x1008, cme:0x1010)
+          PatchPoint MethodRedefined(NilClass@0x1000, respond_to?@0x1038, cme:0x1040)
+          PatchPoint MethodRedefined(NilClass@0x1000, respond_to_missing?@0x1068, cme:0x1070)
+          PatchPoint MethodRedefined(NilClass@0x1000, method_missing@0x1098, cme:0x10a0)
+          v22:NilClass = Const Value(nil)
+          v23:NilClass = Const Value(nil)
+          PatchPoint NoEPEscape(test)
+          v32:ArrayExact = NewArray v23, v22
+          CheckInterrupts
+          Return v32
         ");
     }
 
@@ -6374,7 +6412,7 @@ pub(crate) mod hir_build_tests {
           v11:NilClass = Const Value(nil)
           Jump bb3(v8, v9, v10, v11)
         bb3(v13:BasicObject, v14:BasicObject, v15:NilClass, v16:NilClass):
-          v22:ArrayExact = GuardType v14, ArrayExact
+          v22:Array = ExpandArrayToAry v14
           v23:CInt64 = ArrayLength v22
           v24:ArrayExact = NewArray
           v25:CInt64[1] = Const CInt64(1)
@@ -6425,7 +6463,7 @@ pub(crate) mod hir_build_tests {
           v13:NilClass = Const Value(nil)
           Jump bb3(v9, v10, v11, v12, v13)
         bb3(v15:BasicObject, v16:BasicObject, v17:NilClass, v18:NilClass, v19:NilClass):
-          v25:ArrayExact = GuardType v16, ArrayExact
+          v25:Array = ExpandArrayToAry v16
           v26:CInt64 = ArrayLength v25
           v27:ArrayExact = NewArray
           v28:CInt64[1] = Const CInt64(1)
@@ -6479,6 +6517,8 @@ pub(crate) mod hir_build_tests {
           PatchPoint MethodRedefined(NilClass@0x1008, respond_to_missing?@0x1070, cme:0x1078)
           PatchPoint MethodRedefined(NilClass@0x1008, method_missing@0x10a0, cme:0x10a8)
           v26:NilClass = GuardType v14, NilClass recompile
+          v27:NilClass = Const Value(nil)
+          v28:NilClass = Const Value(nil)
           PatchPoint NoEPEscape(test)
           CheckInterrupts
           Return v14
@@ -6518,6 +6558,7 @@ pub(crate) mod hir_build_tests {
           PatchPoint MethodRedefined(NilClass@0x1008, method_missing@0x10a0, cme:0x10a8)
           v26:NilClass = GuardType v14, NilClass recompile
           v27:ArrayExact = NewArray
+          v28:NilClass = Const Value(nil)
           PatchPoint NoEPEscape(test)
           CheckInterrupts
           Return v14
@@ -6551,7 +6592,7 @@ pub(crate) mod hir_build_tests {
           v11:NilClass = Const Value(nil)
           Jump bb3(v8, v9, v10, v11)
         bb3(v13:BasicObject, v14:BasicObject, v15:NilClass, v16:NilClass):
-          v22:ArrayExact = GuardType v14, ArrayExact
+          v22:ArrayExact = GuardType v14, ArrayExact recompile
           v23:CInt64 = ArrayLength v22
           v24:CInt64[1] = Const CInt64(1)
           v25:BasicObject = ArrayArefChecked v22, v24, v23
