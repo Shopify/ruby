@@ -147,6 +147,242 @@ fn test_nil() {
 }
 
 #[test]
+fn test_protected_send_checks_current_caller_self() {
+    assert_snapshot!(assert_compiles_allowing_exits(r#"
+        module Caller
+          def call_secret(other)
+            other.secret
+          rescue NoMethodError
+            :denied
+          end
+        end
+        class Root
+          include Caller
+        end
+        class Owner < Root
+          protected def secret = 47
+        end
+        class Child < Owner; end
+        class Sibling < Root; end
+        module Secret
+          protected def secret = 59
+        end
+        class ModuleOwner
+          include Caller, Secret
+        end
+        class OtherModuleOwner
+          include Caller, Secret
+        end
+        owner, child, sibling = Owner.new, Child.new, Sibling.new
+        module_owner, other_module_owner = ModuleOwner.new, OtherModuleOwner.new
+        singleton = Object.new
+        singleton.extend(Caller, Secret)
+        30.times do
+          owner.call_secret(owner)
+          child.call_secret(owner)
+          module_owner.call_secret(module_owner)
+          other_module_owner.call_secret(module_owner)
+          singleton.call_secret(singleton)
+        end
+        [owner.call_secret(owner), child.call_secret(owner), sibling.call_secret(owner),
+         module_owner.call_secret(module_owner), other_module_owner.call_secret(module_owner),
+         sibling.call_secret(module_owner), singleton.call_secret(singleton),
+         singleton.call_secret(owner), owner.call_secret(owner)]
+    "#), @"[47, 47, :denied, 59, 59, :denied, 59, :denied, 47]");
+}
+
+#[test]
+fn test_protected_send_checks_instance_exec_self() {
+    assert_snapshot!(assert_compiles_allowing_exits(r#"
+        class Owner < BasicObject
+          protected def secret = 47
+          def permission_block
+            ->(other) do
+              other.secret
+            rescue ::NoMethodError
+              :denied
+            end
+          end
+        end
+        class Child < Owner; end
+        owner = Owner.new
+        call = owner.permission_block
+        30.times { owner.instance_exec(owner, &call) }
+        [owner.instance_exec(owner, &call), Child.new.instance_exec(owner, &call),
+         BasicObject.new.instance_exec(owner, &call), owner.instance_exec(owner, &call)]
+    "#), @"[47, 47, :denied, 47]");
+}
+
+#[test]
+fn test_protected_attr_and_struct_member_check_caller_self() {
+    // The methods of Calls are compiled with an Owner or a Pair as self, then run with a Stranger
+    assert_snapshot!(assert_compiles_allowing_exits(r#"
+        module Calls
+          def read(other) = other.v
+          def write(other) = (other.v = 48)
+          def member(other) = [other.a, (other.b = 4)]
+          def const_read = OWNER.v
+          def const_write = (OWNER.v = 49)
+          def try(name, *args) = (send(name, *args) rescue :denied)
+        end
+        class Owner
+          include Calls
+          def initialize = @v = 47
+          protected attr_accessor :v
+        end
+        Pair = Struct.new(:a, :b) do
+          include Calls
+          protected :a, :b=
+        end
+        class Stranger
+          include Calls
+        end
+        OWNER = Owner.new
+        owner = Owner.new
+        pair = Pair.new(1, 2)
+        30.times { owner.read(owner); owner.write(owner); pair.member(pair); owner.const_read; owner.const_write }
+        stranger = Stranger.new
+        [owner.read(owner), stranger.try(:read, owner), owner.write(owner), stranger.try(:write, owner),
+         pair.member(pair), stranger.try(:member, pair), owner.const_read, stranger.try(:const_read),
+         owner.const_write, stranger.try(:const_write)]
+    "#), @"[48, :denied, 48, :denied, [1, 4], :denied, 49, :denied, 49, :denied]");
+}
+
+#[test]
+fn test_protected_bmethod_and_module_method_check_caller_self() {
+    // from_module's defined class is an ICLASS, and the VM checks kind_of?(Protected)
+    assert_snapshot!(assert_compiles_allowing_exits(r#"
+        module Calls
+          def bmethod(other) = other.dm
+          def from(other) = other.from_module
+          def try(name, other) = (send(name, other) rescue :denied)
+        end
+        module Protected
+          protected def from_module = 47
+        end
+        class Owner
+          include Calls
+          include Protected
+          define_method(:dm) { 46 }
+          protected :dm
+        end
+        class Sibling
+          include Calls
+          include Protected
+        end
+        class Stranger
+          include Calls
+        end
+        owner = Owner.new
+        30.times { owner.bmethod(owner); owner.from(owner) }
+        stranger = Stranger.new
+        [owner.bmethod(owner), stranger.try(:bmethod, owner), Sibling.new.try(:bmethod, owner),
+         owner.from(owner), stranger.try(:from, owner), Sibling.new.from(owner)]
+    "#), @"[46, :denied, :denied, 47, :denied, 47]");
+}
+
+#[test]
+fn test_protected_cfunc_checks_caller_self() {
+    assert_snapshot!(assert_compiles_allowing_exits(r#"
+        module Calls
+          def half(other) = other.fdiv(2)
+          def power(other) = other.pow(2)
+          def try(name, other) = (send(name, other) rescue :denied)
+        end
+        class Integer
+          include Calls
+          protected :fdiv, :pow
+        end
+        class Stranger
+          include Calls
+        end
+        30.times { 1.half(255); 1.power(255) }
+        stranger = Stranger.new
+        [1.half(255), stranger.try(:half, 255), 1.power(255), stranger.try(:power, 255)]
+    "#), @"[127.5, :denied, 65025, :denied]");
+}
+
+#[test]
+fn test_protected_send_visibility_changes() {
+    assert_snapshot!(assert_compiles_allowing_exits(r#"
+        class Owner
+          protected def secret = 47
+          def call_secret(other)
+            other.secret
+          rescue NoMethodError
+            :denied
+          end
+        end
+        owner = Owner.new
+        30.times { owner.call_secret(owner) }
+        values = [owner.call_secret(owner)]
+        Owner.send(:public, :secret)
+        values << owner.call_secret(owner)
+        Owner.send(:private, :secret)
+        values << owner.call_secret(owner)
+        Owner.send(:protected, :secret)
+        30.times { owner.call_secret(owner) }
+        values << owner.call_secret(owner)
+        values
+    "#), @"[47, 47, :denied, 47]");
+}
+
+#[test]
+fn test_protected_alias_visibility_and_definition_changes() {
+    assert_snapshot!(assert_compiles_allowing_exits(r#"
+        module Secret
+          protected def original = 47
+        end
+        class Owner
+          include Secret
+          alias secret original
+          def call_secret(other)
+            other.secret
+          rescue NoMethodError
+            :denied
+          end
+        end
+        owner = Owner.new
+        30.times { owner.call_secret(owner) }
+        values = [owner.call_secret(owner)]
+        Owner.send(:private, :secret)
+        values << owner.call_secret(owner)
+        Owner.class_eval { def secret = 99 }
+        values << owner.call_secret(owner)
+        values
+    "#), @"[47, :denied, 99]");
+}
+
+#[test]
+fn test_protected_send_refinement() {
+    assert_snapshot!(assert_compiles_allowing_exits(r#"
+        class Owner
+          protected def secret = 47
+        end
+        module Refined
+          refine Owner do
+            protected def secret = 71
+          end
+        end
+        class Owner
+          using Refined
+          def call_secret(other) = other.secret
+        end
+        module Outside
+          using Refined
+          def self.call_secret(other)
+            other.secret
+          rescue NoMethodError
+            :denied
+          end
+        end
+        owner = Owner.new
+        30.times { owner.call_secret(owner) }
+        [owner.call_secret(owner), Outside.call_secret(owner)]
+    "#), @"[71, :denied]");
+}
+
+#[test]
 fn test_function_stub_profiles_before_compiling() {
     rb_zjit_prepare_options();
     set_inline_threshold(0);
