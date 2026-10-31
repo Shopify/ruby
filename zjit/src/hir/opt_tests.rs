@@ -30624,39 +30624,146 @@ mod hir_opt_tests {
           v7:BasicObject = LoadArg :o@1
           Jump bb3(v6, v7)
         bb3(v9:BasicObject, v10:BasicObject):
-          v17:Fixnum[1] = Const Value(1)
+          CondBranchHasType v10, Fixnum, bb7(), bb8()
+        bb7():
+          PatchPoint BOPRedefined(INTEGER_REDEFINED_OP_FLAG, BOP_EQQ)
+          PatchPoint BOPRedefined(FLOAT_REDEFINED_OP_FLAG, BOP_EQQ)
+          v19:Fixnum = RefineType v10, Fixnum
+          v20:Fixnum[2] = Const Value(2)
+          CondBranchFixnumCmp Lt, v19, v20, bb9(), bb10()
+        bb9():
+          v22:Fixnum[1] = Const Value(1)
+          CondBranchFixnumCmp Eq, v19, v22, bb5(), bb4()
+        bb10():
+          v24:Fixnum[2] = Const Value(2)
+          CondBranchFixnumCmp Eq, v19, v24, bb6(), bb4()
+        bb8():
+          v27:Fixnum[1] = Const Value(1)
           PatchPoint MethodRedefined(Integer@0x1008, ===@0x1010, cme:0x1018)
-          v83:Fixnum = GuardType v10, Fixnum recompile
-          v84:BoolExact = FixnumEq v17, v83
+          v98:Fixnum = GuardType v10, Fixnum recompile
+          v99:BoolExact = FixnumEq v27, v98
           PatchPoint NoEPEscape(test)
-          CondBranchTest v84, bb4(), bb6()
-        bb4():
+          CondBranchTest v99, bb5(), bb11()
+        bb5():
           PatchPoint MethodRedefined(#<Class:#<Object>>@0x1040, foo@0x1048, cme:0x1050)
-          v86:ObjectSubclass[class_exact:#<Class:#<Object>>] = GuardType v9, ObjectSubclass[class_exact:#<Class:#<Object>>] recompile
-          v87:Fixnum[1] = Const Value(1)
+          v101:ObjectSubclass[class_exact:#<Class:#<Object>>] = GuardType v9, ObjectSubclass[class_exact:#<Class:#<Object>>] recompile
+          v102:Fixnum[1] = Const Value(1)
           PatchPoint NoEPEscape(test)
           CheckInterrupts
-          Return v87
-        bb6():
-          v28:Fixnum[2] = Const Value(2)
+          Return v102
+        bb11():
+          v38:Fixnum[2] = Const Value(2)
           PatchPoint MethodRedefined(Integer@0x1008, ===@0x1010, cme:0x1018)
-          v92:BoolExact = FixnumEq v28, v83
+          v107:BoolExact = FixnumEq v38, v98
           PatchPoint NoEPEscape(test)
-          CondBranchTest v92, bb5(), bb7()
-        bb5():
+          CondBranchTest v107, bb6(), bb12()
+        bb6():
           PatchPoint MethodRedefined(#<Class:#<Object>>@0x1040, bar@0x1078, cme:0x1080)
-          v94:ObjectSubclass[class_exact:#<Class:#<Object>>] = GuardType v9, ObjectSubclass[class_exact:#<Class:#<Object>>] recompile
-          v95:Fixnum[2] = Const Value(2)
+          v109:ObjectSubclass[class_exact:#<Class:#<Object>>] = GuardType v9, ObjectSubclass[class_exact:#<Class:#<Object>>] recompile
+          v110:Fixnum[2] = Const Value(2)
           PatchPoint NoEPEscape(test)
+          CheckInterrupts
+          Return v110
+        bb12():
+          Jump bb4()
+        bb4():
+          PatchPoint MethodRedefined(#<Class:#<Object>>@0x1040, baz@0x10a8, cme:0x10b0)
+          v112:ObjectSubclass[class_exact:#<Class:#<Object>>] = GuardType v9, ObjectSubclass[class_exact:#<Class:#<Object>>] recompile
+          v113:Fixnum[3] = Const Value(3)
+          PatchPoint NoEPEscape(test)
+          CheckInterrupts
+          Return v113
+        ");
+    }
+
+    #[test]
+    fn test_opt_case_dispatch_fixnum_binary_search() {
+        // When every literal is a Fixnum, a Fixnum key finds its body by a binary search of
+        // CondBranchFixnumCmp instead of the chain of === checks.
+        set_call_threshold(3);
+        eval("
+            def test(o)
+              case o
+              when 1 then :one
+              when 2 then :two
+              when 3 then :three
+              else :other
+              end
+            end
+            test(1)
+            test(3)
+            test(4)
+        ");
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:3:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :o@0x1000
+          Jump bb3(v1, v3)
+        bb2():
+          EntryPoint JIT(0)
+          v6:BasicObject = LoadArg :self@0
+          v7:BasicObject = LoadArg :o@1
+          Jump bb3(v6, v7)
+        bb3(v9:BasicObject, v10:BasicObject):
+          CondBranchHasType v10, Fixnum, bb8(), bb9()
+        bb8():
+          PatchPoint BOPRedefined(INTEGER_REDEFINED_OP_FLAG, BOP_EQQ)
+          PatchPoint BOPRedefined(FLOAT_REDEFINED_OP_FLAG, BOP_EQQ)
+          v19:Fixnum = RefineType v10, Fixnum
+          v20:Fixnum[2] = Const Value(2)
+          CondBranchFixnumCmp Lt, v19, v20, bb10(), bb11()
+        bb10():
+          v22:Fixnum[1] = Const Value(1)
+          CondBranchFixnumCmp Eq, v19, v22, bb5(), bb4()
+        bb11():
+          v24:Fixnum[3] = Const Value(3)
+          CondBranchFixnumCmp Lt, v19, v24, bb12(), bb13()
+        bb12():
+          v26:Fixnum[2] = Const Value(2)
+          CondBranchFixnumCmp Eq, v19, v26, bb6(), bb4()
+        bb13():
+          v28:Fixnum[3] = Const Value(3)
+          CondBranchFixnumCmp Eq, v19, v28, bb7(), bb4()
+        bb9():
+          v31:Fixnum[1] = Const Value(1)
+          PatchPoint MethodRedefined(Integer@0x1008, ===@0x1010, cme:0x1018)
+          v116:Fixnum = GuardType v10, Fixnum recompile
+          v117:BoolExact = FixnumEq v31, v116
+          PatchPoint NoEPEscape(test)
+          CondBranchTest v117, bb5(), bb14()
+        bb5():
+          v71:StaticSymbol[:one] = Const Value(VALUE(0x1040))
+          CheckInterrupts
+          Return v71
+        bb14():
+          v42:Fixnum[2] = Const Value(2)
+          PatchPoint MethodRedefined(Integer@0x1008, ===@0x1010, cme:0x1018)
+          v122:BoolExact = FixnumEq v42, v116
+          PatchPoint NoEPEscape(test)
+          CondBranchTest v122, bb6(), bb15()
+        bb6():
+          v83:StaticSymbol[:two] = Const Value(VALUE(0x1048))
+          CheckInterrupts
+          Return v83
+        bb15():
+          v53:Fixnum[3] = Const Value(3)
+          PatchPoint MethodRedefined(Integer@0x1008, ===@0x1010, cme:0x1018)
+          v127:BoolExact = FixnumEq v53, v116
+          PatchPoint NoEPEscape(test)
+          CondBranchTest v127, bb7(), bb16()
+        bb7():
+          v95:StaticSymbol[:three] = Const Value(VALUE(0x1050))
           CheckInterrupts
           Return v95
-        bb7():
-          PatchPoint MethodRedefined(#<Class:#<Object>>@0x1040, baz@0x10a8, cme:0x10b0)
-          v97:ObjectSubclass[class_exact:#<Class:#<Object>>] = GuardType v9, ObjectSubclass[class_exact:#<Class:#<Object>>] recompile
-          v98:Fixnum[3] = Const Value(3)
-          PatchPoint NoEPEscape(test)
+        bb16():
+          Jump bb4()
+        bb4():
+          v107:StaticSymbol[:other] = Const Value(VALUE(0x1058))
           CheckInterrupts
-          Return v98
+          Return v107
         ");
     }
 
