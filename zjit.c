@@ -427,6 +427,29 @@ rb_zjit_new_obj_shape(VALUE flags, size_t alloc_size)
     return (flags & SHAPE_FLAG_MASK) | ((VALUE)shape_id << SHAPE_FLAG_SHIFT);
 }
 
+VALUE rb_vm_getinstancevariable(const rb_iseq_t *iseq, VALUE obj, ID id, IVC ic);
+
+// rb_vm_getinstancevariable() for JIT code that missed the instruction's inline cache. For a
+// T_OBJECT, put the object's shape in the inline cache, so the JIT code that checks it before
+// calling this hits on the next read of an object in the same shape. vm_getivar() caches the
+// shape that the ivar was added in, which serves it as a hint for the tree walk, but never
+// matches the object's shape exactly when ivars were added after it.
+VALUE
+rb_zjit_getinstancevariable_on_cache_miss(const rb_iseq_t *iseq, VALUE obj, ID id, IVC ic)
+{
+    if (!SPECIAL_CONST_P(obj) && BUILTIN_TYPE(obj) == T_OBJECT) {
+        VALUE fields_obj = ROBJECT_FIELDS_OBJ(obj);
+        shape_id_t shape_id = RBASIC_SHAPE_ID_FOR_READ(fields_obj);
+        if (!rb_shape_complex_p(shape_id)) {
+            attr_index_t index;
+            if (!rb_shape_get_iv_index(shape_id, id, &index)) index = ATTR_INDEX_NOT_SET;
+            ATOMIC_U64_SET_RELAXED(ic->value, rb_getivar_cache_pack(shape_id, index));
+            return index == ATTR_INDEX_NOT_SET ? Qnil : rb_imemo_fields_ptr(fields_obj)[index];
+        }
+    }
+    return rb_vm_getinstancevariable(iseq, obj, id, ic);
+}
+
 VALUE
 rb_zjit_defined_ivar(VALUE obj, ID id, VALUE pushval)
 {
