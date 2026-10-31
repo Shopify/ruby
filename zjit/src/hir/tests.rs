@@ -6928,31 +6928,47 @@ pub(crate) mod hir_build_tests {
           v7:BasicObject = LoadArg :o@1
           Jump bb3(v6, v7)
         bb3(v9:BasicObject, v10:BasicObject):
-          v17:Fixnum[1] = Const Value(1)
-          v20:BasicObject = Send v17, :===, v10 # SendFallbackReason: Uncategorized(opt_send_without_block)
-          PatchPoint NoEPEscape(test)
-          v24:Truthy = RefineType v20, Truthy
-          CondBranchTest v20, bb4(v9, v10, v10), bb6()
-        bb4(v46:BasicObject, v47:BasicObject, v48:BasicObject):
-          v53:StaticSymbol[:one] = Const Value(VALUE(0x1008))
-          CheckInterrupts
-          Return v53
-        bb6():
-          v26:Falsy = RefineType v20, Falsy
-          v28:Fixnum[2] = Const Value(2)
-          v31:BasicObject = Send v28, :===, v10 # SendFallbackReason: Uncategorized(opt_send_without_block)
-          PatchPoint NoEPEscape(test)
-          v35:Truthy = RefineType v31, Truthy
-          CondBranchTest v31, bb5(v9, v10, v10), bb7()
-        bb5(v58:BasicObject, v59:BasicObject, v60:BasicObject):
-          v65:StaticSymbol[:two] = Const Value(VALUE(0x1010))
-          CheckInterrupts
-          Return v65
+          CondBranchHasType v10, Fixnum, bb7(), bb8()
         bb7():
-          v37:Falsy = RefineType v31, Falsy
-          v41:StaticSymbol[:other] = Const Value(VALUE(0x1018))
+          PatchPoint BOPRedefined(INTEGER_REDEFINED_OP_FLAG, BOP_EQQ)
+          PatchPoint BOPRedefined(FLOAT_REDEFINED_OP_FLAG, BOP_EQQ)
+          v19:Fixnum = RefineType v10, Fixnum
+          v20:Fixnum[2] = Const Value(2)
+          CondBranchFixnumCmp Lt, v19, v20, bb9(), bb10()
+        bb9():
+          v22:Fixnum[1] = Const Value(1)
+          CondBranchFixnumCmp Eq, v19, v22, bb5(v9, v10, v10), bb4(v9, v10, v10)
+        bb10():
+          v24:Fixnum[2] = Const Value(2)
+          CondBranchFixnumCmp Eq, v19, v24, bb6(v9, v10, v10), bb4(v9, v10, v10)
+        bb8():
+          v27:Fixnum[1] = Const Value(1)
+          v30:BasicObject = Send v27, :===, v10 # SendFallbackReason: Uncategorized(opt_send_without_block)
+          PatchPoint NoEPEscape(test)
+          v34:Truthy = RefineType v30, Truthy
+          CondBranchTest v30, bb5(v9, v10, v10), bb11()
+        bb5(v49:BasicObject, v50:BasicObject, v51:BasicObject):
+          v56:StaticSymbol[:one] = Const Value(VALUE(0x1008))
           CheckInterrupts
-          Return v41
+          Return v56
+        bb11():
+          v36:Falsy = RefineType v30, Falsy
+          v38:Fixnum[2] = Const Value(2)
+          v41:BasicObject = Send v38, :===, v10 # SendFallbackReason: Uncategorized(opt_send_without_block)
+          PatchPoint NoEPEscape(test)
+          v45:Truthy = RefineType v41, Truthy
+          CondBranchTest v41, bb6(v9, v10, v10), bb12()
+        bb6(v61:BasicObject, v62:BasicObject, v63:BasicObject):
+          v68:StaticSymbol[:two] = Const Value(VALUE(0x1010))
+          CheckInterrupts
+          Return v68
+        bb12():
+          v47:Falsy = RefineType v41, Falsy
+          Jump bb4(v9, v10, v10)
+        bb4(v73:BasicObject, v74:BasicObject, v75:BasicObject):
+          v80:StaticSymbol[:other] = Const Value(VALUE(0x1018))
+          CheckInterrupts
+          Return v80
         ");
     }
 }
