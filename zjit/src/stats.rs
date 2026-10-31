@@ -336,6 +336,8 @@ make_counters! {
         setivar_fallback_new_shape_complex,
         setivar_fallback_new_shape_needs_extension,
         setivar_fallback_no_side_exits,
+        // Runtime miss of every arm of a shape chain in a version that may side-exit
+        setivar_fallback_shape_chain_miss,
     }
 
     // Ivar fallback counters that are summed as dynamic_getivar_count
@@ -352,6 +354,8 @@ make_counters! {
         getivar_fallback_complex,
         getivar_fallback_no_side_exits,
         getivar_fallback_multi_ractor,
+        // Runtime miss of every arm of a shape chain in a version that may side-exit
+        getivar_fallback_shape_chain_miss,
     }
 
     // Ivar fallback counters that are summed as dynamic_definedivar_count
