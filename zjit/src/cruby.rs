@@ -293,6 +293,9 @@ pub enum ShapeLayout {
 
 pub const INVALID_SHAPE_ID: ShapeId = ShapeId(rb_invalid_shape_id);
 
+/// The attr_index_t of an inline cache entry for an ivar that a shape doesn't have. See shape.h.
+pub const ATTR_INDEX_NOT_SET: attr_index_t = attr_index_t::MAX;
+
 impl ShapeId {
     pub fn is_valid(self) -> bool {
         self != INVALID_SHAPE_ID
