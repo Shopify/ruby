@@ -104,6 +104,9 @@ pub struct IseqVersion {
 
     /// Distinct ISEQs of `jit_frames` other than `iseq`, e.g. inlined callees. Few per version.
     pub jit_frame_iseqs: Vec<IseqPtr>,
+    /// Per-call-site caches of a receiver class that the JIT code writes at run time. See
+    /// [`crate::hir::Function::klass_caches`]. Marked and moved by [`crate::gc`].
+    pub klass_caches: Vec<Box<VALUE>>,
 }
 
 /// We use a raw pointer instead of Rc to save space for refcount
@@ -136,6 +139,7 @@ impl IseqVersion {
             is_resume: false,
             jit_frames: vec![],
             jit_frame_iseqs: vec![],
+            klass_caches: vec![],
         };
         let version_ptr = Box::into_raw(Box::new(version));
         NonNull::new(version_ptr).expect("no null from Box")
