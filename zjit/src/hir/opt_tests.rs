@@ -4722,6 +4722,132 @@ mod hir_opt_tests {
     }
 
     #[test]
+    fn test_fuse_fixnum_lt_into_branch() {
+        eval("
+            def test(a, b) = a < b ? 1 : 2
+            test(1, 2)
+            test(3, 3)
+        ");
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:2:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :a@0x1000
+          v4:BasicObject = LoadField v2, :b@0x1001
+          Jump bb3(v1, v3, v4)
+        bb2():
+          EntryPoint JIT(0)
+          v7:BasicObject = LoadArg :self@0
+          v8:BasicObject = LoadArg :a@1
+          v9:BasicObject = LoadArg :b@2
+          Jump bb3(v7, v8, v9)
+        bb3(v11:BasicObject, v12:BasicObject, v13:BasicObject):
+          PatchPoint MethodRedefined(Integer@0x1008, <@0x1010, cme:0x1018)
+          v44:Fixnum = GuardType v12, Fixnum recompile
+          v45:Fixnum = GuardType v13, Fixnum recompile
+          CondBranchFixnumCmp Lt, v44, v45, bb5(), bb4()
+        bb5():
+          v26:Fixnum[1] = Const Value(1)
+          CheckInterrupts
+          Return v26
+        bb4():
+          v36:Fixnum[2] = Const Value(2)
+          CheckInterrupts
+          Return v36
+        ");
+    }
+
+    #[test]
+    fn test_fixnum_neq_branch_is_not_fused_through_inlined_neq() {
+        eval("
+            def test(a, b) = a != b ? 1 : 2
+            test(1, 2)
+            test(3, 3)
+        ");
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:2:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :a@0x1000
+          v4:BasicObject = LoadField v2, :b@0x1001
+          Jump bb3(v1, v3, v4)
+        bb2():
+          EntryPoint JIT(0)
+          v7:BasicObject = LoadArg :self@0
+          v8:BasicObject = LoadArg :a@1
+          v9:BasicObject = LoadArg :b@2
+          Jump bb3(v7, v8, v9)
+        bb3(v11:BasicObject, v12:BasicObject, v13:BasicObject):
+          PatchPoint MethodRedefined(Integer@0x1008, !=@0x1010, cme:0x1018)
+          v43:Fixnum = GuardType v12, Fixnum recompile
+          PushInlineFrame :!=, v43 (0x1040), num_args=1
+          PatchPoint MethodRedefined(Integer@0x1008, ==@0x1060, cme:0x1068)
+          v69:Fixnum = GuardType v13, Fixnum recompile
+          v70:BoolExact = FixnumEq v43, v69
+          v56:BoolExact = BoolNegate v70
+          PatchPoint NoEPEscape(!=)
+          PopInlineFrame
+          CondBranchTest v56, bb5(), bb4()
+        bb5():
+          v26:Fixnum[1] = Const Value(1)
+          CheckInterrupts
+          Return v26
+        bb4():
+          v36:Fixnum[2] = Const Value(2)
+          CheckInterrupts
+          Return v36
+        ");
+    }
+
+    #[test]
+    fn test_do_not_fuse_fixnum_compare_with_other_uses() {
+        eval("
+            def test(a, b)
+              c = a < b
+              c ? c : 2
+            end
+            test(1, 2)
+            test(3, 3)
+        ");
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:3:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :a@0x1000
+          v4:BasicObject = LoadField v2, :b@0x1001
+          Jump bb3(v1, v3, v4)
+        bb2():
+          EntryPoint JIT(0)
+          v8:BasicObject = LoadArg :self@0
+          v9:BasicObject = LoadArg :a@1
+          v10:BasicObject = LoadArg :b@2
+          Jump bb3(v8, v9, v10)
+        bb3(v13:BasicObject, v14:BasicObject, v15:BasicObject):
+          v53:NilClass = Const Value(nil)
+          PatchPoint MethodRedefined(Integer@0x1008, <@0x1010, cme:0x1018)
+          v50:Fixnum = GuardType v14, Fixnum recompile
+          v51:Fixnum = GuardType v15, Fixnum recompile
+          v52:BoolExact = FixnumLt v50, v51
+          v28:FalseClass = RefineType v52, Falsy
+          CondBranchTest v52, bb5(), bb4()
+        bb5():
+          v30:TrueClass = RefineType v52, Truthy
+          CheckInterrupts
+          Return v30
+        bb4():
+          v42:Fixnum[2] = Const Value(2)
+          CheckInterrupts
+          Return v42
+        ");
+    }
+
+    #[test]
     fn test_do_not_eliminate_get_constant_path() {
         eval("
             def test()
@@ -28299,8 +28425,7 @@ mod hir_opt_tests {
           v34:Fixnum[0] = Const Value(0)
           PatchPoint MethodRedefined(Integer@0x1060, <@0x1068, cme:0x1070)
           v61:Fixnum = GuardType v10, Fixnum recompile
-          v62:BoolExact = FixnumLt v61, v34
-          CondBranchTest v62, bb7(), bb6()
+          CondBranchFixnumCmp Lt, v61, v34, bb7(), bb6()
         bb7():
           v43:Fixnum[0] = Const Value(0)
           Jump bb4(v43)
@@ -28348,18 +28473,15 @@ mod hir_opt_tests {
           v15:Fixnum[0] = Const Value(0)
           PatchPoint MethodRedefined(Integer@0x1008, <@0x1010, cme:0x1018)
           v82:Fixnum = GuardType v10, Fixnum recompile
-          v83:BoolExact = FixnumLt v82, v15
-          CondBranchTest v83, bb7(), bb6()
+          CondBranchFixnumCmp Lt, v82, v15, bb7(), bb6()
         bb7():
           v26:Fixnum[0] = Const Value(0)
           PatchPoint MethodRedefined(Integer@0x1008, <@0x1010, cme:0x1018)
-          v87:BoolExact = FixnumLt v82, v26
-          CondBranchTest v87, bb8(), bb5()
+          CondBranchFixnumCmp Lt, v82, v26, bb8(), bb5()
         bb8():
           v37:Fixnum[0] = Const Value(0)
           PatchPoint MethodRedefined(Integer@0x1008, <@0x1010, cme:0x1018)
-          v91:BoolExact = FixnumLt v82, v37
-          CondBranchTest v91, bb9(), bb4()
+          CondBranchFixnumCmp Lt, v82, v37, bb9(), bb4()
         bb9():
           v47:Fixnum[3] = Const Value(3)
           CheckInterrupts
@@ -30076,8 +30198,7 @@ mod hir_opt_tests {
           v34:BasicObject = LoadField v13, :@hclk_target@0x1040
           PatchPoint MethodRedefined(Integer@0x1008, <=@0x1041, cme:0x1048)
           v70:Fixnum = GuardType v34, Fixnum recompile
-          v72:BoolExact = FixnumLe v70, v67
-          CondBranchTest v72, bb5(), bb4()
+          CondBranchFixnumCmp Le, v70, v67, bb5(), bb4()
         bb5():
           PatchPoint NoSingletonClass(C@0x1070)
           PatchPoint MethodRedefined(C@0x1070, foo@0x1078, cme:0x1080)
