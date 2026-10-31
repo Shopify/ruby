@@ -3047,7 +3047,7 @@ RUBY_DEBUG_EXPORT(ruby_debug_vm_exec, vm_exec)
 
 #if USE_ZJIT
 // Like vm_exec(), but run the current frame in the interpreter without entering its JIT code.
-// ZJIT runs a callee of JIT code with it when the callee can't be compiled.
+// ZJIT runs a callee of JIT code with it when the callee is too cold to compile or can't be compiled.
 VALUE
 rb_vm_exec_interpreter(rb_execution_context_t *ec)
 {

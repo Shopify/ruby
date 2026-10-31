@@ -4748,13 +4748,14 @@ c_callable! {
                 return stub_fallback_for_compile_error(compile_error).raw_ptr(cb);
             }
 
-            // Exit to the interpreter until the callee ISEQ collects enough profiles.
+            // Run the callee in the interpreter until it collects enough profiles. Return its
+            // result to the caller instead of exiting the caller to the interpreter as well,
+            // which would leave the rest of the caller, e.g. a long loop, to the interpreter.
             if !unsafe { rb_zjit_iseq_has_profiled_enough(iseq) } {
                 // Preserve the reference owned by the stub when iseq_call is dropped.
                 unsafe { Rc::increment_strong_count(iseq_call_ptr as *const IseqCall); }
                 prepare_for_exit(iseq, cfp, sp, argc, num_opts_filled, None);
-                incr_exit_counter(Counter::exit_function_stub_not_profiled);
-                return ZJITState::get_materialize_exit_trampoline().raw_ptr(cb);
+                return ZJITState::get_exec_callee_trampoline().raw_ptr(cb);
             }
 
             // Otherwise, attempt to compile the ISEQ. We have to mark_all_executable() beyond this point.
