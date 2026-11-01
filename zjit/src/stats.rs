@@ -155,6 +155,9 @@ make_counters! {
     // Default counters that are available without --zjit-stats
     default {
         compiled_iseq_count,
+        compiled_resume_entry_count,
+        // Number of times the interpreter resumed a frame in a compiled resume entry
+        resumed_frame_count,
         failed_iseq_count,
         jit_frame_heap_bytes,
         jit_frame_stack_map_bytes,

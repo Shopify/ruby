@@ -18,15 +18,15 @@ use crate::invariants::{
 };
 use crate::gc::append_gc_offsets;
 use crate::jit_frame::PendingJITFrame;
-use crate::payload::{IseqCodePtrs, IseqStatus, IseqVersion, IseqVersionRef, JITFrame, get_iseq_payload_ptr, get_or_create_iseq_payload};
+use crate::payload::{IseqCodePtrs, IseqStatus, IseqVersion, IseqVersionRef, IseqPayload, JITFrame, ResumeEntry, get_iseq_payload_ptr, get_or_create_iseq_payload};
 use crate::profile::reset_profiles_remaining;
 use crate::perf;
-use crate::state::{can_start_compile, ZJITState};
+use crate::state::{can_start_compile, rb_zjit_compiling_p, ZJITState};
 use crate::stats::{CompileError, exit_counter_for_compile_error, exit_counter_for_unhandled_hir_insn, incr_counter, incr_counter_by, send_fallback_counter, send_fallback_counter_for_method_type, send_fallback_counter_for_super_method_type, send_fallback_counter_ptr_for_opcode, send_fallback_counter_for_optimized_method_type};
 use crate::stats::{counter_ptr, with_compile_time_stat, trace_compile_phase, trace_compile_phase_with, Counter, Counter::{compile_time_ns, exit_compile_error}};
 use crate::{asm::CodeBlock, cruby::*, options::debug, virtualmem::CodePtr};
 use crate::backend::lir::{self, Assembler, CArgLocation, C_ARG_OPNDS, C_RET_OPND, CFP, EC, NATIVE_BASE_PTR, NATIVE_STACK_PTR, Opnd, SP, SideExit, SideExitRecompile, SideExitStackMap, SideExitTarget, StackMapEntry, Target, asm_ccall, asm_comment};
-use crate::hir::{self, iseq_to_hir, BlockId, Invariant, RangeType, SideExitReason::{self, *}, SpecialBackrefSymbol, SpecialObjectType};
+use crate::hir::{self, iseq_to_hir, iseq_to_hir_resume, BlockId, Invariant, RangeType, SideExitReason::{self, *}, SpecialBackrefSymbol, SpecialObjectType};
 use crate::hir::{BlockHandler, CCallVariadicData, CCallWithFrameData, CondBranchHasTypeData, Const, FieldName, FrameState, Function, Insn, InsnId, Recompile, SendDirectData, SendFallbackReason, qualified_method_name};
 use crate::hir_type::{types, Type};
 use crate::options::{get_option, InlineDepth, DEFAULT_MAX_VERSIONS};
@@ -197,10 +197,9 @@ fn update_cref(iseq: IseqPtr, cref: *const rb_cref_t) {
 }
 
 /// CRuby API to compile a given ISEQ.
-/// If jit_exception is true, compile JIT code for handling exceptions.
-/// See jit_compile_exception() for details.
+/// Exception handlers are compiled by [rb_zjit_resume_entry] instead.
 #[unsafe(no_mangle)]
-pub extern "C" fn rb_zjit_iseq_gen_entry_point(iseq: IseqPtr, ec: EcPtr, jit_exception: bool) -> *const u8 {
+pub extern "C" fn rb_zjit_iseq_gen_entry_point(iseq: IseqPtr, ec: EcPtr) -> *const u8 {
     // Don't compile when there is insufficient native stack space
     if unsafe { rb_ec_stack_check(ec as _) } != 0 {
         incr_counter!(skipped_native_stack_full);
@@ -220,12 +219,11 @@ pub extern "C" fn rb_zjit_iseq_gen_entry_point(iseq: IseqPtr, ec: EcPtr, jit_exc
         update_cref(iseq, unsafe { rb_zjit_frame_cref(get_ec_cfp(ec)) });
 
         let cb = ZJITState::get_code_block();
-        let mut code_ptr = with_compile_time_stat(compile_time_ns, || gen_iseq_entry_point(cb, iseq, jit_exception));
+        let mut code_ptr = with_compile_time_stat(compile_time_ns, || gen_iseq_entry_point(cb, iseq));
 
         if let Err(err) = &code_ptr {
             // Assert that the ISEQ compiles if RubyVM::ZJIT.assert_compiles is enabled.
-            // We assert only `jit_exception: false` cases until we support exception handlers.
-            if ZJITState::assert_compiles_enabled() && !jit_exception {
+            if ZJITState::assert_compiles_enabled() {
                 let iseq_location = iseq_get_location(iseq, 0);
                 panic!("Failed to compile: {iseq_location}: {err:?}");
             }
@@ -245,12 +243,7 @@ pub extern "C" fn rb_zjit_iseq_gen_entry_point(iseq: IseqPtr, ec: EcPtr, jit_exc
 }
 
 /// Compile an entry point for a given ISEQ
-fn gen_iseq_entry_point(cb: &mut CodeBlock, iseq: IseqPtr, jit_exception: bool) -> Result<CodePtr, CompileError> {
-    // We don't support exception handlers yet
-    if jit_exception {
-        return gen_exception_handler_counter(cb);
-    }
-
+fn gen_iseq_entry_point(cb: &mut CodeBlock, iseq: IseqPtr) -> Result<CodePtr, CompileError> {
     trace_compile_phase_with(|| iseq_get_location(iseq, 0), || {
         // Compile ISEQ into High-level IR
         let function = crate::stats::with_time_stat(Counter::compile_hir_time_ns, || compile_iseq(iseq).inspect_err(|_| {
@@ -266,6 +259,136 @@ fn gen_iseq_entry_point(cb: &mut CodeBlock, iseq: IseqPtr, jit_exception: bool) 
     })
 }
 
+/// Return JIT code that resumes a frame of `iseq` at `insn_idx` with `stack_size` values on its
+/// operand stack, or null to keep running the frame in the interpreter. The interpreter calls
+/// this when it resumes a frame whose JIT code was unwound, i.e. for exception handlers and for
+/// the frames that an exception handler or a non-local exit returns to. See zjit_exec_resume()
+/// in vm.c.
+///
+/// An entry is compiled once a frame has been resumed at the same PC and stack depth
+/// [`resume_threshold`] times. An ISEQ that calls haven't profiled, e.g. a rescue clause, is
+/// profiled from `--zjit-profile-threshold` resumes like calls to it would.
+#[unsafe(no_mangle)]
+pub extern "C" fn rb_zjit_resume_entry(ec: EcPtr, iseq: IseqPtr, payload: *const IseqPayload, insn_idx: usize, stack_size: usize) -> *const u8 {
+    let (Ok(insn_idx), Ok(stack_size)) = (u16::try_from(insn_idx), u8::try_from(stack_size)) else { return std::ptr::null() };
+
+    // The payload is written only while holding the VM lock, which also stops other Ractors
+    // at a barrier, so reading it here without the lock is safe. This fast path only returns
+    // compiled entries.
+    let find_entry = |payload: &IseqPayload| payload.resume_entries.iter()
+        .position(|entry| entry.insn_idx == insn_idx && entry.stack_size == stack_size);
+    let entry_idx = unsafe { payload.as_ref() }.and_then(find_entry);
+    if let Some(entry_idx) = entry_idx {
+        let entry = &unsafe { &*payload }.resume_entries[entry_idx];
+        let status = entry.version.map(|version| &unsafe { version.as_ref() }.status);
+        if let Some(IseqStatus::Compiled(code_ptrs)) = status {
+            incr_counter!(resumed_frame_count);
+            // Without the VM lock, another Ractor may be writing code, so don't borrow the code block.
+            return code_ptrs.start_ptr.raw_ptr(&ZJITState::get_code_region_base());
+        }
+        // An entry that failed to compile or used up its versions stays in the interpreter.
+        // Don't take the VM lock, which stops every other Ractor, on each resume to find that out.
+        if matches!(status, Some(IseqStatus::CantCompile(_))) || entry.num_versions >= max_iseq_versions() {
+            incr_counter!(exit_exception_handler);
+            return std::ptr::null();
+        }
+    }
+    // Nor when there is nothing to count toward, because ZJIT has stopped compiling.
+    if unsafe { !rb_zjit_compiling_p } {
+        return std::ptr::null();
+    }
+    // Otherwise, count the resume and maybe compile the entry. Other Ractors may be doing the same
+    // for this entry, or creating others in resume_entries, so do it all while holding the VM lock.
+    // The entry may have been compiled by another Ractor since the check above.
+    with_vm_lock(src_loc!(), || {
+        let payload = get_or_create_iseq_payload(iseq);
+        let profiled = !payload.versions.is_empty();
+        let entry_idx = find_entry(payload).unwrap_or_else(|| {
+            payload.resume_entries.push(ResumeEntry { insn_idx, stack_size, count: 0, num_versions: 0, version: None });
+            payload.resume_entries.len() - 1
+        });
+        let entry = &mut payload.resume_entries[entry_idx];
+        if let Some(version) = entry.version {
+            match &unsafe { version.as_ref() }.status {
+                IseqStatus::Compiled(code_ptrs) => {
+                    incr_counter!(resumed_frame_count);
+                    return code_ptrs.start_ptr.raw_ptr(ZJITState::get_code_block());
+                }
+                IseqStatus::CantCompile(_) => {
+                    incr_counter!(exit_exception_handler);
+                    return std::ptr::null();
+                }
+                IseqStatus::NotCompiled | IseqStatus::Invalidated => {}
+            }
+        }
+        if entry.num_versions >= max_iseq_versions() {
+            incr_counter!(exit_exception_handler);
+            return std::ptr::null();
+        }
+
+        // Like a call to the ISEQ, profile the frames resumed here before compiling the entry,
+        // unless calls to the ISEQ already profiled it. Rescue and ensure ISEQs, for example,
+        // run only on this path.
+        entry.count += 1;
+        if !profiled && entry.count == unsafe { crate::options::rb_zjit_profile_threshold } {
+            unsafe { rb_zjit_profile_enable(iseq) };
+        }
+        if entry.count < resume_threshold()
+            || !can_start_compile() || unsafe { rb_ec_stack_check(ec as _) } != 0 {
+            return std::ptr::null();
+        }
+
+        entry.count = 0;
+        let cb = ZJITState::get_code_block();
+        let code_ptr = with_compile_time_stat(compile_time_ns, || gen_resume_entry(cb, iseq, entry_idx));
+        cb.mark_all_executable();
+        code_ptr.map_or_else(|_| {
+            incr_counter!(exit_exception_handler);
+            std::ptr::null()
+        }, |code_ptr| code_ptr.raw_ptr(cb))
+    })
+}
+
+/// Number of times a frame has to be resumed at the same PC and stack depth to compile a resume
+/// entry for it. A resumed frame usually runs only the rest of its body, often just returning
+/// what a call returned, which the interpreter runs cheaply, so an entry needs more evidence
+/// than a call to pay off its compile time. This is like HotSpot, whose tiered OSR compile
+/// threshold for back-edges (Tier4BackEdgeThreshold) is 8x its invocation threshold.
+fn resume_threshold() -> u32 {
+    unsafe { crate::options::rb_zjit_call_threshold }.saturating_mul(10)
+}
+
+/// Compile a version of `iseq` for `payload.resume_entries[entry_idx]`
+fn gen_resume_entry(cb: &mut CodeBlock, iseq: IseqPtr, entry_idx: usize) -> Result<CodePtr, CompileError> {
+    let payload = get_or_create_iseq_payload(iseq);
+    let ResumeEntry { insn_idx, stack_size, .. } = payload.resume_entries[entry_idx];
+    let mut version = IseqVersion::new(iseq);
+    unsafe { version.as_mut() }.is_resume = true;
+    let code_ptrs = trace_compile_phase_with(|| iseq_get_location(iseq, insn_idx.into()), || {
+        let function = crate::stats::with_time_stat(Counter::compile_hir_time_ns, || compile_iseq_with_resume(iseq, Some((insn_idx, stack_size))))?;
+        gen_iseq_body(cb, iseq, version, Some(&function))
+    });
+    let result = match code_ptrs {
+        Ok(code_ptrs) => {
+            let start_ptr = code_ptrs.start_ptr;
+            unsafe { version.as_mut() }.status = IseqStatus::Compiled(code_ptrs);
+            incr_counter!(compiled_resume_entry_count);
+            Ok(start_ptr)
+        }
+        Err(err) => {
+            unsafe { version.as_mut() }.status = IseqStatus::CantCompile(err.clone());
+            incr_counter!(failed_iseq_count);
+            Err(err)
+        }
+    };
+    let payload = get_or_create_iseq_payload(iseq);
+    payload.resume_versions.push(version);
+    let entry = &mut payload.resume_entries[entry_idx];
+    entry.version = Some(version);
+    entry.num_versions += 1;
+    result
+}
+
 /// Invalidate an ISEQ version and allow it to be recompiled on the next call.
 /// Both PatchPoint invalidation and exit-profiling recompilation go through this
 /// function, serving as the central point for all invalidation/recompile decisions.
@@ -275,6 +398,12 @@ fn gen_iseq_entry_point(cb: &mut CodeBlock, iseq: IseqPtr, jit_exception: bool) 
 /// GC) so that all compile/recompile tuning decisions live in one place.
 /// Returns whether `version` was invalidated by this call.
 pub fn invalidate_iseq_version(cb: &mut CodeBlock, iseq: IseqPtr, version: &mut IseqVersionRef) -> bool {
+    if unsafe { version.as_ref() }.is_resume {
+        // Only the interpreter enters a resume entry. rb_zjit_resume_entry() compiles it again.
+        let invalidated = !unsafe { version.as_ref() }.is_invalidated();
+        unsafe { version.as_mut() }.status = IseqStatus::Invalidated;
+        return invalidated;
+    }
     let payload = get_or_create_iseq_payload(iseq);
     if !unsafe { version.as_ref() }.is_invalidated()
         && payload.versions.len() < max_iseq_versions()
@@ -776,6 +905,7 @@ fn gen_insn(cb: &mut CodeBlock, jit: &mut JITState, asm: &mut Assembler, functio
         Insn::InvokeBuiltin { bf, leaf, args, state, .. } => gen_invokebuiltin(jit, asm, function, &function.frame_state(*state), unsafe { &**bf }, *leaf, opnds!(args)),
         Insn::InvokeBlockIseqDirect { iseq, captured, args, state } => gen_invoke_block_iseq_direct(cb, jit, asm, function, *iseq, opnd!(captured), opnds!(args), &function.frame_state(*state)),
         &Insn::EntryPoint { jit_entry_idx } => no_output!(gen_entry_point(jit, asm, jit_entry_idx)),
+        &Insn::ResumeEntryPoint { insn_idx, stack_size } => no_output!(gen_resume_entry_point(jit, asm, insn_idx, stack_size)),
         Insn::Return { val } => no_output!(gen_return(asm, opnd!(val))),
         Insn::FixnumAdd { left, right, state } => gen_fixnum_add(jit, asm, function, opnd!(left), opnd!(right), &function.frame_state(*state)),
         Insn::FixnumSub { left, right, state } => gen_fixnum_sub(jit, asm, function, opnd!(left), opnd!(right), &function.frame_state(*state)),
@@ -3000,12 +3130,27 @@ fn gen_entry_point(jit: &mut JITState, asm: &mut Assembler, jit_entry_idx: Optio
             jit_entry.borrow_mut().start_addr.set(Some(code_ptr));
         });
     }
+    gen_frame_entry_point(jit, asm, entry_pc(jit.iseq(), jit_entry_idx));
+}
+
+/// Compile a frame setup for resuming a frame at `insn_idx` with `stack_size` values on its stack.
+fn gen_resume_entry_point(jit: &JITState, asm: &mut Assembler, insn_idx: u16, stack_size: u8) {
+    gen_frame_entry_point(jit, asm, unsafe { rb_iseq_pc_at_idx(jit.iseq(), insn_idx.into()) });
+
+    // ZJIT keeps the SP register at the bottom of the operand stack while it tracks
+    // stack values in FrameState. The entry block loads them relative to it.
+    if stack_size > 0 {
+        asm.sub_into(SP, (u32::from(stack_size) * SIZEOF_VALUE as u32).into());
+    }
+}
+
+fn gen_frame_entry_point(jit: &JITState, asm: &mut Assembler, pc: *const VALUE) {
     asm.frame_setup(&[]);
 
     // Publish a valid entry JITFrame before setting cfp->jit_return. The entry point is
     // always the top-level frame (depth 0). Inlined frames get their own deeper
     // slots in gen_push_inline_frame().
-    let jit_frame = JITFrame::new_iseq(entry_pc(jit.iseq(), jit_entry_idx), jit.iseq());
+    let jit_frame = JITFrame::new_iseq(pc, jit.iseq());
     asm.mov(Opnd::mem(64, NATIVE_BASE_PTR, -SIZEOF_VALUE_I32), Opnd::const_ptr(jit_frame));
     asm.mov(Opnd::mem(64, CFP, RUBY_OFFSET_CFP_JIT_RETURN), NATIVE_BASE_PTR);
 
@@ -3982,6 +4127,12 @@ fn gen_stack_overflow_check(jit: &mut JITState, asm: &mut Assembler, function: &
 
 /// Convert ISEQ into High-level IR
 fn compile_iseq(iseq: IseqPtr) -> Result<Function, CompileError> {
+    compile_iseq_with_resume(iseq, None)
+}
+
+/// Convert ISEQ into High-level IR. With `resume: Some((insn_idx, stack_size))`, the only
+/// entry resumes a frame at `insn_idx`. See [rb_zjit_resume_entry].
+fn compile_iseq_with_resume(iseq: IseqPtr, resume: Option<(u16, u8)>) -> Result<Function, CompileError> {
     // Convert ZJIT instructions back to bare instructions
     unsafe { crate::cruby::rb_zjit_profile_disable(iseq) };
 
@@ -3994,7 +4145,10 @@ fn compile_iseq(iseq: IseqPtr) -> Result<Function, CompileError> {
     }
 
     let function = trace_compile_phase("build_hir", ||
-        crate::stats::with_time_stat(Counter::compile_hir_build_time_ns, || iseq_to_hir(iseq))
+        crate::stats::with_time_stat(Counter::compile_hir_build_time_ns, || match resume {
+            Some((insn_idx, stack_size)) => iseq_to_hir_resume(iseq, insn_idx, stack_size),
+            None => iseq_to_hir(iseq),
+        })
     );
     let mut function = match function {
         Ok(function) => function,
@@ -4007,9 +4161,12 @@ fn compile_iseq(iseq: IseqPtr) -> Result<Function, CompileError> {
         trace_compile_phase("optimize", || function.optimize());
     }
     function.dump_hir();
-    let non_final_version = get_or_create_iseq_payload(iseq).versions.len() + 1 < max_iseq_versions();
-    if non_final_version {
-        reset_profiles_remaining(iseq);
+    // Compiling a resume entry leaves the profiles for the next version of the ISEQ alone.
+    if resume.is_none() {
+        let non_final_version = get_or_create_iseq_payload(iseq).versions.len() + 1 < max_iseq_versions();
+        if non_final_version {
+            reset_profiles_remaining(iseq);
+        }
     }
     Ok(function)
 }
@@ -4022,6 +4179,8 @@ fn side_exit(jit: &JITState, function: &Function, state: &FrameState, reason: Si
 
 /// Build a Target::SideExit that optionally triggers exit_recompile on the exit path.
 fn side_exit_with_recompile(jit: &JITState, function: &Function, state: &FrameState, reason: SideExitReason, recompile: Option<Recompile>) -> Target {
+    // Recompiling invalidates the ISEQ's current version, which a resume entry's version is not.
+    let recompile = recompile.filter(|_| !unsafe { jit.version.as_ref() }.is_resume);
     let mut exit = build_side_exit(jit, function, state);
     exit.recompile = recompile.map(|_| SideExitRecompile {
         compiled_iseq: Opnd::Value(VALUE::from(jit.iseq())),
@@ -4709,20 +4868,6 @@ fn gen_compile_error_counter(cb: &mut CodeBlock, compile_error: &CompileError) -
     gen_count_side_exit(&mut asm);
     gen_incr_exit_counter(&mut asm, exit_compile_error);
     gen_incr_exit_counter(&mut asm, exit_counter_for_compile_error(compile_error));
-    asm.cret(Qundef.into());
-
-    asm.compile(cb).map(|(code_ptr, gc_offsets)| {
-        assert_eq!(0, gc_offsets.len());
-        code_ptr
-    })
-}
-
-/// Generate a JIT entry that just increments side_exit_count and exit_exception_handler and exits
-fn gen_exception_handler_counter(cb: &mut CodeBlock) -> Result<CodePtr, CompileError> {
-    let mut asm = Assembler::new();
-    asm.new_block_without_id("exception_handler_counter");
-    gen_count_side_exit(&mut asm);
-    gen_incr_exit_counter(&mut asm, Counter::exit_exception_handler);
     asm.cret(Qundef.into());
 
     asm.compile(cb).map(|(code_ptr, gc_offsets)| {
