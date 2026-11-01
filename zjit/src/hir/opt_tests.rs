@@ -28363,23 +28363,9 @@ mod hir_opt_tests {
         bb7():
           v26:Fixnum[0] = Const Value(0)
           PatchPoint MethodRedefined(Integer@0x1008, <@0x1010, cme:0x1018)
-          CondBranchFixnumCmp Lt, v82, v26, bb8(), bb5()
-        bb8():
-          v37:Fixnum[0] = Const Value(0)
-          PatchPoint MethodRedefined(Integer@0x1008, <@0x1010, cme:0x1018)
-          CondBranchFixnumCmp Lt, v82, v37, bb9(), bb4()
-        bb9():
           v47:Fixnum[3] = Const Value(3)
           CheckInterrupts
           Return v47
-        bb4():
-          v74:NilClass = Const Value(nil)
-          CheckInterrupts
-          Return v74
-        bb5():
-          v65:NilClass = Const Value(nil)
-          CheckInterrupts
-          Return v65
         bb6():
           v56:NilClass = Const Value(nil)
           CheckInterrupts
@@ -28418,45 +28404,31 @@ mod hir_opt_tests {
         bb5():
           PatchPoint MethodRedefined(#<Class:#<Object>>@0x1040, inner@0x1048, cme:0x1050)
           v57:ObjectSubclass[class_exact:#<Class:#<Object>>] = GuardType v9, ObjectSubclass[class_exact:#<Class:#<Object>>] recompile
-          PushInlineFrame :inner, v57 (0x1078), num_args=1
-          v73:Fixnum[1] = Const Value(1)
           PatchPoint MethodRedefined(Integer@0x1008, <@0x1010, cme:0x1018)
-          CondBranchFixnumCmp Lt, v54, v73, bb9(), bb8()
-        bb9():
-          PatchPoint MethodRedefined(#<Class:#<Object>>@0x1040, leaf@0x1098, cme:0x10a0)
+          PatchPoint MethodRedefined(#<Class:#<Object>>@0x1040, leaf@0x1078, cme:0x1080)
           PatchPoint NoEPEscape(inner)
-          Jump bb6(v54)
-        bb8():
-          v96:Fixnum[1] = Const Value(1)
-          PatchPoint MethodRedefined(Integer@0x1008, +@0x10c8, cme:0x10d0)
-          v165:Fixnum = FixnumAdd v54, v96
-          PatchPoint MethodRedefined(#<Class:#<Object>>@0x1040, leaf@0x1098, cme:0x10a0)
-          PatchPoint NoEPEscape(inner)
-          Jump bb6(v165)
-        bb6(v107:Fixnum):
-          PopInlineFrame
           PatchPoint NoEPEscape(test)
           CheckInterrupts
-          Return v107
+          Return v54
         bb4():
           v39:Fixnum[2] = Const Value(2)
-          PatchPoint MethodRedefined(Integer@0x1008, +@0x10c8, cme:0x10d0)
+          PatchPoint MethodRedefined(Integer@0x1008, +@0x10a8, cme:0x10b0)
           v62:Fixnum = FixnumAdd v54, v39
           PatchPoint MethodRedefined(#<Class:#<Object>>@0x1040, inner@0x1048, cme:0x1050)
           v64:ObjectSubclass[class_exact:#<Class:#<Object>>] = GuardType v9, ObjectSubclass[class_exact:#<Class:#<Object>>] recompile
-          PushInlineFrame :inner, v64 (0x1078), num_args=1
+          PushInlineFrame :inner, v64 (0x10d8), num_args=1
           v118:Fixnum[1] = Const Value(1)
           PatchPoint MethodRedefined(Integer@0x1008, <@0x1010, cme:0x1018)
           CondBranchFixnumCmp Lt, v62, v118, bb13(), bb12()
         bb13():
-          PatchPoint MethodRedefined(#<Class:#<Object>>@0x1040, leaf@0x1098, cme:0x10a0)
+          PatchPoint MethodRedefined(#<Class:#<Object>>@0x1040, leaf@0x1078, cme:0x1080)
           PatchPoint NoEPEscape(inner)
           Jump bb10(v62)
         bb12():
           v141:Fixnum[1] = Const Value(1)
-          PatchPoint MethodRedefined(Integer@0x1008, +@0x10c8, cme:0x10d0)
+          PatchPoint MethodRedefined(Integer@0x1008, +@0x10a8, cme:0x10b0)
           v177:Fixnum = FixnumAdd v62, v141
-          PatchPoint MethodRedefined(#<Class:#<Object>>@0x1040, leaf@0x1098, cme:0x10a0)
+          PatchPoint MethodRedefined(#<Class:#<Object>>@0x1040, leaf@0x1078, cme:0x1080)
           PatchPoint NoEPEscape(inner)
           Jump bb10(v177)
         bb10(v152:Fixnum):
@@ -28700,7 +28672,7 @@ mod hir_opt_tests {
         let inline_count_before = counters.inline_method_count;
         hir_string("test");
         let inlined = counters.inline_method_count - inline_count_before;
-        assert_eq!(inlined, 25, "Unexpected number of inlined calls under the default budget");
+        assert_eq!(inlined, 14, "Unexpected number of inlined calls under the default budget");
     }
 
     #[test]
