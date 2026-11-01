@@ -170,6 +170,8 @@ class << RubyVM::ZJIT
       :dynamic_definedivar_count,
 
       :compiled_iseq_count,
+      :compiled_resume_entry_count,
+      :resumed_frame_count,
       :compiled_side_exit_count,
       :failed_iseq_count,
       :jit_frame_count,

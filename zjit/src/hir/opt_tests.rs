@@ -26667,7 +26667,7 @@ mod hir_opt_tests {
           v5:BasicObject = LoadArg :self@0
           Jump bb3(v5)
         bb3(v8:BasicObject):
-          v122:NilClass = Const Value(nil)
+          v123:NilClass = Const Value(nil)
           v13:NilClass = Const Value(nil)
           v15:TrueClass|NilClass = Defined yield, v13
           CondBranchTest v15, bb9(), bb4()
@@ -26698,12 +26698,12 @@ mod hir_opt_tests {
           v92:CInt64 = IntAnd v87, v91
           v93:Iseq = LoadField v92, :code_iseq@0x1001
           v94:Iseq[VALUE(0x1008)] = GuardBitEquals v93, Value(VALUE(0x1008)) recompile
-          v101:Fixnum[1] = Const Value(1)
-          v102:Fixnum = FixnumAdd v53, v101
-          Jump bb8(v102)
+          v102:Fixnum[1] = Const Value(1)
+          v103:Fixnum = FixnumAdd v53, v102
+          Jump bb8(v103)
         bb4():
           v27:CPtr = LoadSP
-          StoreField v27, :i@0x1010, v122
+          StoreField v27, :i@0x1010, v123
           v30:BasicObject = InvokeBuiltin <inline_expr>, v8
           PatchPoint NoEPEscape(each)
           CheckInterrupts
@@ -26950,9 +26950,9 @@ mod hir_opt_tests {
           v95:CInt64 = UnboxFixnum v68
           v96:BasicObject = ArrayAref v11, v95
           PatchPoint NoEPEscape(each)
-          v110:Fixnum[1] = Const Value(1)
-          v111:Fixnum = FixnumAdd v68, v110
-          Jump bb10(v111)
+          v111:Fixnum[1] = Const Value(1)
+          v112:Fixnum = FixnumAdd v68, v111
+          Jump bb10(v112)
         ");
     }
 
@@ -32285,6 +32285,104 @@ mod hir_opt_tests {
           v53:CPtr = GetEP 1
           v54:BasicObject = LoadField v53, :x@0x1082
           Throw TAG_RETURN, v54
+        ");
+    }
+
+    #[test]
+    fn test_resume_entry_loads_locals_and_stack_from_frame() {
+        // A frame resumed after its rescue modifier is entered only at the resume PC, with its
+        // locals and the operand stack that the rescue left loaded from the frame.
+        eval("
+            def test(a)
+              b = a + 1
+              [b, (raise rescue 2)]
+            end
+            test(1)
+        ");
+        let iseq = crate::cruby::with_rubyvm(|| get_method_iseq("self", "test"));
+        unsafe { crate::cruby::rb_zjit_profile_disable(iseq) };
+        // The rescue modifier continues at the newarray with `b` and `2` on the stack.
+        let mut insn_idx = 0;
+        let newarray_idx = loop {
+            let opcode = iseq_opcode_at_idx(iseq, insn_idx);
+            if opcode == YARVINSN_newarray {
+                break u16::try_from(insn_idx).unwrap();
+            }
+            insn_idx += insn_len(opcode as usize);
+        };
+        let mut function = iseq_to_hir_resume(iseq, newarray_idx, 2).unwrap();
+        function.optimize();
+        function.validate().unwrap();
+        assert_snapshot!(hir_string_function(&function), @"
+        fn test@<compiled>:3:
+        bb1():
+          EntryPoint resume(13, stack_size=2)
+          v2:CPtr = GetEP 0
+          v3:BasicObject = LoadField v2, :a@0x1000
+          v4:BasicObject = LoadField v2, :b@0x1001
+          v5:CPtr = LoadSP
+          v6:BasicObject = LoadField v5, :stack[0]@0x1002
+          v7:BasicObject = LoadField v5, :stack[1]@0x1003
+          v16:ArrayExact = NewArray v6, v7
+          CheckInterrupts
+          Return v16
+        ");
+    }
+
+    #[test]
+    fn test_resume_entry_guards_array_each_index() {
+        eval("[1, 2, 3].each { |x| x }");
+        let iseq = crate::cruby::with_rubyvm(|| get_instance_method_iseq("Array", "each"));
+        unsafe { crate::cruby::rb_zjit_profile_disable(iseq) };
+        let mut insn_idx = 0;
+        let after_yield_idx = loop {
+            let opcode = iseq_opcode_at_idx(iseq, insn_idx);
+            insn_idx += insn_len(opcode as usize);
+            if opcode == YARVINSN_invokeblock {
+                break u16::try_from(insn_idx).unwrap();
+            }
+        };
+        let mut function = iseq_to_hir_resume(iseq, after_yield_idx, 1).unwrap();
+        function.optimize();
+        function.validate().unwrap();
+        assert_snapshot!(hir_string_function(&function), @"
+        fn each@<internal:array>:
+        bb1():
+          EntryPoint resume(27, stack_size=1)
+          v1:BasicObject = LoadSelf
+          v2:CPtr = GetEP 0
+          v3:BasicObject = LoadField v2, :i@0x1000
+          v4:CPtr = LoadSP
+          v5:BasicObject = LoadField v4, :stack[0]@0x1001
+          Jump bb2(v3, v5)
+        bb2(v8:BasicObject, v9:BasicObject):
+          v14:Fixnum = GuardType v8, Fixnum recompile
+          v15:Fixnum[1] = Const Value(1)
+          v16:Fixnum = FixnumAdd v14, v15
+          PatchPoint NoEPEscape(each)
+          v25:Array = RefineType v1, Array
+          v26:CInt64 = ArrayLength v25
+          v27:Fixnum = BoxFixnum v26
+          v28:BoolExact = FixnumGe v16, v27
+          CondBranchTest v28, bb8(), bb6()
+        bb8():
+          CheckInterrupts
+          Return v1
+        bb6():
+          v49:Array = RefineType v1, Array
+          v50:CInt64 = UnboxFixnum v16
+          v51:BasicObject = ArrayAref v49, v50
+          PatchPoint NoEPEscape(each)
+          v55:CPtr = GetEP 0
+          v56:CInt64 = LoadField v55, :VM_ENV_DATA_INDEX_SPECVAL@0x1002
+          v57:CInt64[3] = Const CInt64(3)
+          v58:CInt64 = IntAnd v56, v57
+          v59:CInt64[1] = GuardBitEquals v58, CInt64(1) recompile
+          v60:CInt64[-4] = Const CInt64(-4)
+          v61:CInt64 = IntAnd v56, v60
+          v62:Iseq = LoadField v61, :code_iseq@0x1003
+          v63:Iseq[VALUE(0x1008)] = GuardBitEquals v62, Value(VALUE(0x1008)) recompile
+          Jump bb2(v16, v51)
         ");
     }
 
