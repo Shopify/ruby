@@ -8363,6 +8363,27 @@ fn test_while_loop() {
 }
 
 #[test]
+fn test_while_loop_interrupted() {
+    // The interrupt check of a fused `while i < n` exits before the compare, so the interpreter
+    // re-executes the compare and the branch, which handles the interrupt.
+    eval("
+        def test(n)
+          i = 0
+          while i < n
+            i += 1
+          end
+          i
+        end
+        test(10) # profile
+    ");
+    assert_snapshot!(inspect("
+        r = [test(10)]
+        Thread.new { sleep 0.01; Thread.main.raise 'stop' }
+        r << begin; test(1 << 60); rescue => e; e.message; end
+    "), @r#"[10, "stop"]"#);
+}
+
+#[test]
 fn test_while_loop_chain() {
     assert_snapshot!(inspect("
         def test(n)
@@ -9467,7 +9488,7 @@ fn test_instance_eval_cref_does_not_retain_receiver() {
         make_receivers(RetainWMap)
     ");
     assert!(get_or_create_iseq_payload(get_proc_iseq("RetainBlock")).cref.is_none());
-    assert_snapshot!(inspect("4.times { GC.start }; RetainWMap.keys.size"), @"1");
+    assert_snapshot!(inspect("4.times { GC.start }; RetainWMap.keys.size"), @"0");
 }
 
 #[test]
