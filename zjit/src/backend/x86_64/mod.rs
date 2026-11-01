@@ -487,11 +487,12 @@ impl Assembler {
             // in place with push_insn while we iterate over the old ones.
             let insns = std::mem::take(&mut self.basic_blocks[block_id.0].insns);
             self.basic_blocks[block_id.0].insn_ids.clear();
+            self.basic_blocks[block_id.0].insns.reserve(insns.len());
+            self.basic_blocks[block_id.0].insn_ids.reserve(insns.len());
 
             let asm = &mut *self;
 
-            for insn in insns.iter() {
-                let mut insn = insn.clone();
+            for mut insn in insns {
                 match &mut insn {
                     Insn::Add { left, right, out } |
                     Insn::Sub { left, right, out } |

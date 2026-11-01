@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::hash::BuildHasherDefault;
+use std::collections::{HashSet, VecDeque};
+use crate::fxhash::HashMap;
 use std::fmt;
 use std::mem::take;
 use std::rc::Rc;
@@ -18,7 +18,7 @@ use crate::virtualmem::CodePtr;
 use crate::asm::{CodeBlock, Label, LabelName};
 use crate::state::ZJITState;
 use crate::exit_desc::{ExitDescriptor, ExitLoc};
-use crate::cast::{IntoU64, IntoUsize};
+use crate::cast::IntoUsize;
 
 /// LIR Block ID. Unique ID for each block, and also defined in LIR so
 /// we can differentiate it from HIR block ids.
@@ -626,39 +626,6 @@ impl From<VALUE> for Opnd {
 pub enum BlockHandler {
     Iseq(IseqPtr),
     Value(Opnd),
-}
-
-/// The hash function of rustc's FxHasher: fast, but not resistant to HashDoS, which
-/// doesn't matter for keys built by the compiler.
-#[derive(Default)]
-struct FxHasher {
-    hash: u64,
-}
-
-impl FxHasher {
-    fn add(&mut self, word: u64) {
-        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
-    }
-}
-
-impl std::hash::Hasher for FxHasher {
-    fn write(&mut self, bytes: &[u8]) {
-        for chunk in bytes.chunks(8) {
-            let mut word = [0; 8];
-            word[..chunk.len()].copy_from_slice(chunk);
-            self.add(u64::from_le_bytes(word));
-        }
-    }
-
-    fn write_u8(&mut self, i: u8) { self.add(i.into()) }
-    fn write_u16(&mut self, i: u16) { self.add(i.into()) }
-    fn write_u32(&mut self, i: u32) { self.add(i.into()) }
-    fn write_u64(&mut self, i: u64) { self.add(i) }
-    fn write_usize(&mut self, i: usize) { self.add(i.as_u64()) }
-
-    fn finish(&self) -> u64 {
-        self.hash
-    }
 }
 
 /// Context for a side exit. If `SideExit` matches, it reuses the same code.
@@ -2023,6 +1990,11 @@ impl Assembler
         let bb_id = BlockId(self.basic_blocks.len());
         let mut lir_bb = BasicBlock::new(bb_id, old_block.hir_block_id, old_block.is_entry, old_block.rpo_index);
         lir_bb.parameters = old_block.parameters.clone();
+        // Splitting emits somewhat more instructions than it consumes. Reserve them upfront
+        // rather than growing the vectors one doubling at a time.
+        let capacity = old_block.insns.len() + old_block.insns.len() / 2;
+        lir_bb.insns.reserve(capacity);
+        lir_bb.insn_ids.reserve(capacity);
         self.basic_blocks.push(lir_bb);
         bb_id
     }
@@ -2650,7 +2622,7 @@ impl Assembler
         let parcopy_spare_slot = self.stack_state.parcopy_spare_slot;
 
         // Count predecessors for each block
-        let mut num_predecessors: HashMap<BlockId, usize> = HashMap::new();
+        let mut num_predecessors: HashMap<BlockId, usize> = HashMap::default();
         let block_order = self.block_order();
         for &block_id in &block_order {
             for succ in self.basic_blocks[block_id.0].successors() {
@@ -3317,14 +3289,15 @@ impl Assembler
             asm.pos_marker(move |ret_addr, cb| crate::exit_desc::register(ret_addr, cb, &desc));
         }
 
-        // Extract targets first so that we can update instructions while referencing part of them.
-        let mut targets = HashMap::new();
+        // Take the targets out of the instructions first so that we can compile them while
+        // emitting exit code. Every taken target is replaced with the label of its exit below.
+        let mut targets = Vec::new();
 
         for block_id in self.block_order() {
-            let block = &self.basic_blocks[block_id.0];
-            for (idx, insn) in block.insns.iter().enumerate() {
-                if let Some(target @ Target::SideExit(..)) = insn.target() {
-                    targets.insert((block_id.0, idx), target.clone());
+            let block = &mut self.basic_blocks[block_id.0];
+            for (idx, insn) in block.insns.iter_mut().enumerate() {
+                if let Some(target @ Target::SideExit(..)) = insn.target_mut() {
+                    targets.push(((block_id.0, idx), std::mem::replace(target, Target::Label(Label(usize::MAX)))));
                 }
             }
         }
@@ -3337,9 +3310,7 @@ impl Assembler
         let exit_block = self.new_block_without_id("side_exits");
 
         // Map from SideExit to compiled Label. This table is used to deduplicate side exit code.
-        // A SideExit holds every stack slot and local of each frame, so hash it with FxHasher
-        // rather than SipHash; the keys are not attacker-controlled.
-        let mut compiled_exits: HashMap<SideExit, Label, BuildHasherDefault<FxHasher>> =
+        let mut compiled_exits: HashMap<SideExit, Label> =
             HashMap::with_capacity_and_hasher(targets.len(), Default::default());
 
         // Start a new perf range for side exits.
@@ -3454,9 +3425,10 @@ impl Assembler
             VisitEdges,
             VisitSelf,
         }
-        let mut result = vec![];
+        let mut result = Vec::with_capacity(self.basic_blocks.len());
         let mut seen = BlockSet::with_capacity(self.basic_blocks.len());
-        let mut stack: Vec<_> = starts.iter().map(|&start| (start, Action::VisitEdges)).collect();
+        let mut stack: Vec<_> = Vec::with_capacity(self.basic_blocks.len() * 2);
+        stack.extend(starts.iter().map(|&start| (start, Action::VisitEdges)));
         while let Some((block, action)) = stack.pop() {
             if action == Action::VisitSelf {
                 result.push(block);
@@ -3864,7 +3836,7 @@ fn format_insn_compact(asm: &Assembler, insn: &Insn) -> String {
 impl fmt::Display for Assembler {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         // Count the number of duplicated label names to disambiguate them if needed
-        let mut label_counts: HashMap<&LabelName, usize> = HashMap::new();
+        let mut label_counts: HashMap<&LabelName, usize> = HashMap::default();
         let colors = crate::ttycolors::get_colors();
         let bold_begin = colors.bold_begin;
         let bold_end = colors.bold_end;
