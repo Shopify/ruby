@@ -6617,10 +6617,11 @@ pub(crate) mod hir_build_tests {
           Jump bb12(v96)
         bb12(v92:BasicObject):
           PatchPoint NoEPEscape(each)
-          v103:Fixnum[1] = Const Value(1)
-          v104:Fixnum = FixnumAdd v76, v103
+          v103:Fixnum = GuardType v76, Fixnum recompile
+          v104:Fixnum[1] = Const Value(1)
+          v105:Fixnum = FixnumAdd v103, v104
           PatchPoint NoEPEscape(each)
-          Jump bb8(v75, v104)
+          Jump bb8(v75, v105)
         bb4(v22:BasicObject, v23:NilClass):
           v27:CPtr = LoadSP
           StoreField v27, :i@0x1001, v23

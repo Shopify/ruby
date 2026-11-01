@@ -14,6 +14,12 @@ pub struct IseqPayload {
     pub profile: IseqProfile,
     /// JIT code versions. Different versions should have different assumptions.
     pub versions: Vec<IseqVersionRef>,
+    /// Entries that resume a frame of this ISEQ in JIT code at an instruction other than
+    /// the start, e.g. after an exception handler. See [`crate::codegen::rb_zjit_resume_entry`].
+    pub resume_entries: Vec<ResumeEntry>,
+    /// Every version compiled for `resume_entries`, including invalidated ones whose code
+    /// may still be running. Kept for GC, like `versions`.
+    pub resume_versions: Vec<IseqVersionRef>,
     /// Whether a previous compilation of this ISEQ was invalidated due to
     /// singleton class creation (violation of [`crate::hir::Invariant::NoSingletonClass`]).
     pub was_invalidated_for_singleton_class_creation: bool,
@@ -41,6 +47,8 @@ impl IseqPayload {
         Self {
             profile: IseqProfile::new(),
             versions: vec![],
+            resume_entries: vec![],
+            resume_versions: vec![],
             was_invalidated_for_singleton_class_creation: false,
             self_is_heap_object: false,
             cref: None,
@@ -48,6 +56,24 @@ impl IseqPayload {
             may_write_block_code: None,
         }
     }
+
+    /// Every JIT code version of the ISEQ, including the ones for resume entries.
+    pub fn all_versions(&self) -> impl Iterator<Item = IseqVersionRef> + '_ {
+        self.versions.iter().chain(self.resume_versions.iter()).copied()
+    }
+}
+
+/// An entry that resumes a frame at `insn_idx` with `stack_size` values on its operand stack.
+#[derive(Debug)]
+pub struct ResumeEntry {
+    pub insn_idx: u16,
+    pub stack_size: u8,
+    /// Number of times the frame has been resumed here without compiled code
+    pub count: u32,
+    /// Number of versions compiled for the entry
+    pub num_versions: usize,
+    /// The latest version compiled for the entry
+    pub version: Option<IseqVersionRef>,
 }
 
 /// JIT code version. When the same ISEQ is compiled with a different assumption, a new version is created.
@@ -67,6 +93,9 @@ pub struct IseqVersion {
 
     /// JIT-to-JIT calls to the ISEQ. The IseqPayload's ISEQ is the callee of it.
     pub incoming: Vec<IseqCallRef>,
+
+    /// Whether this version is for a [`ResumeEntry`] rather than the start of the ISEQ.
+    pub is_resume: bool,
 }
 
 /// We use a raw pointer instead of Rc to save space for refcount
@@ -86,6 +115,7 @@ impl IseqVersion {
             gc_offsets: vec![],
             outgoing: vec![],
             incoming: vec![],
+            is_resume: false,
         };
         let version_ptr = Box::into_raw(Box::new(version));
         NonNull::new(version_ptr).expect("no null from Box")

@@ -1363,9 +1363,11 @@ fn inline_kernel_class(fun: &mut hir::Function, block: hir::BlockId, _recv: hir:
 }
 
 /// Inline `fixnum_inc(ec, self, num)` implies FixnumAdd(num, 1).
-/// num is always a Fixnum (starts at 0 and is incremented by fixnum_inc).
+/// num is always a Fixnum (starts at 0 and is incremented by fixnum_inc). An entry that loads
+/// it from the frame doesn't know that, so it's guarded there.
 fn inline_fixnum_inc(fun: &mut hir::Function, block: hir::BlockId, _recv: hir::InsnId, args: &[hir::InsnId], state: hir::InsnId) -> Option<hir::InsnId> {
     let &[_self, num] = args else { return None; };
+    let num = fun.coerce_to(block, num, types::Fixnum, state);
     let one = fun.push_insn(block, hir::Insn::Const { val: hir::Const::Value(VALUE::fixnum_from_usize(1)) });
     let result = fun.push_insn(block, hir::Insn::FixnumAdd { left: num, right: one, state });
     Some(result)
