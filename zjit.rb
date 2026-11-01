@@ -170,6 +170,8 @@ class << RubyVM::ZJIT
       :dynamic_definedivar_count,
 
       :compiled_iseq_count,
+      :compiled_lukewarm_iseq_count,
+      :lukewarm_tier_up_count,
       :compiled_resume_entry_count,
       :resumed_frame_count,
       :compiled_side_exit_count,
