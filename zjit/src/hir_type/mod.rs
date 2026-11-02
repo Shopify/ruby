@@ -324,6 +324,7 @@ impl Type {
         else if val == Qnil { types::NilClass }
         else if val == Qtrue { types::TrueClass }
         else if val == Qfalse { types::FalseClass }
+        else if val == crate::cruby::Qundef { types::Undef }
         else if val.cme_p() {
             // NB: Checking for CME has to happen before looking at class_of because that's not
             // valid on imemo.
