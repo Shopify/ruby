@@ -308,6 +308,8 @@ pub fn init() -> Annotations {
     annotate!(rb_cFloat, ">", inline_float_gt);
     annotate!(rb_cFloat, ">=", inline_float_ge);
     annotate!(rb_cInteger, "to_f", inline_integer_to_f);
+    let math_singleton = unsafe { rb_singleton_class(rb_mMath) };
+    annotate!(math_singleton, "sqrt", inline_math_sqrt);
     annotate!(rb_cFloat, "to_int", inline_float_to_i);
     annotate!(rb_cFloat, "==", inline_float_eq);
     annotate!(rb_cString, "to_s", inline_string_to_s, types::StringExact);
@@ -984,6 +986,14 @@ fn inline_float_gt(fun: &mut hir::Function, block: hir::BlockId, recv: hir::Insn
 
 fn inline_float_ge(fun: &mut hir::Function, block: hir::BlockId, recv: hir::InsnId, args: &[hir::InsnId], state: hir::InsnId) -> Option<hir::InsnId> {
     try_inline_float_cmp(fun, block, ID!(ge), BOP_GE, recv, args, state)
+}
+
+/// Math.sqrt of a Flonum is computed inline with a square root instruction
+fn inline_math_sqrt(fun: &mut hir::Function, block: hir::BlockId, _recv: hir::InsnId, args: &[hir::InsnId], state: hir::InsnId) -> Option<hir::InsnId> {
+    let &[val] = args else { return None; };
+    if !fun.likely_a(val, types::Flonum, state) { return None; }
+    let val = fun.coerce_to(block, val, types::Flonum, state);
+    Some(fun.push_insn(block, hir::Insn::FloatSqrt { val, state }))
 }
 
 /// Integer#to_f of a Fixnum is leaf and does not allocate: every Fixnum converts to a double
