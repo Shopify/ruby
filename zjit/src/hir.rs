@@ -9966,8 +9966,8 @@ impl Function {
         }
     }
 
-    /// Remove duplicate PatchPoint instructions within each basic block and
-    /// hoist the remaining ones to the start of their span.
+    /// Remove duplicate PatchPoint instructions, within each basic block and across forward edges,
+    /// and hoist the remaining ones to the start of their span.
     ///
     /// A PatchPoint is emitted right before the code that relies on its
     /// Invariant, but it checks nothing at run time. So, it is just as correct
@@ -9993,8 +9993,28 @@ impl Function {
         // The instructions that follow the current span's PatchPoints.
         let mut non_patch_points: Vec<InsnId> = Vec::new();
 
-        for block_id in self.reverse_post_order() {
-            let mut seen = HashSet::default();
+        let cfi = ControlFlowInfo::new(self);
+        let mut rpo_indexes = vec![usize::MAX; self.blocks.len()];
+        for (rpo_index, &block_id) in cfi.reverse_post_order().iter().enumerate() {
+            rpo_indexes[block_id] = rpo_index;
+        }
+        // The invariants that every path to the end of each block has checked since the last
+        // instruction that may invalidate one, by block
+        let mut checked_at_end: Vec<HashSet<Invariant>> = vec![HashSet::default(); self.blocks.len()];
+        for (rpo_index, &block_id) in cfi.reverse_post_order().iter().enumerate() {
+            // A block starts with the invariants checked at the end of all of its predecessors.
+            // Don't look through back edges, whose sources haven't been visited yet.
+            let preds = cfi.predecessors(block_id);
+            let mut seen = match preds.split_first() {
+                Some((&first, rest)) if preds.iter().all(|&pred| rpo_indexes[pred] < rpo_index) => {
+                    let mut seen = checked_at_end[first].clone();
+                    for &pred in rest {
+                        seen.retain(|invariant| checked_at_end[pred].contains(invariant));
+                    }
+                    seen
+                }
+                _ => HashSet::default(),
+            };
             // The FrameState that the current span's PatchPoints exit with (None when outside a span).
             let mut span_state: Option<InsnId> = None;
             let insns = std::mem::take(&mut self.blocks[block_id].insns);
@@ -10037,6 +10057,7 @@ impl Function {
             }
             new_insns.append(&mut non_patch_points);
             self.blocks[block_id].insns = new_insns;
+            checked_at_end[block_id] = seen;
         }
     }
 
