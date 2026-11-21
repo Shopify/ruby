@@ -5609,7 +5609,8 @@ impl Function {
                         if send_block == Some(BlockHandler::BlockArg) && def_type == VM_METHOD_TYPE_ISEQ {
                             // Reject complex argument passing before emitting any block-arg guard;
                             // a guard in front of a send that stays dynamic gates nothing.
-                            if unspecializable_call_type(flags & !VM_CALL_ARGS_BLOCKARG) {
+                            // Caller splats are expanded below, also with a block arg.
+                            if unspecializable_call_type(flags & !(VM_CALL_ARGS_BLOCKARG | VM_CALL_ARGS_SPLAT)) {
                                 self.count_complex_call_features(block, insn_id, flags, state);
                                 self.set_dynamic_send_reason(insn_id, ComplexArgPass);
                                 self.push_insn_id(block, insn_id); continue;
