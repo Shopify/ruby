@@ -27757,6 +27757,104 @@ mod hir_opt_tests {
     }
 
     #[test]
+    fn test_zsuper_with_keyword_params_optimizes() {
+        eval("
+            class A
+              def foo(x, b: 0, a:) = [x, a, b]
+            end
+            class B < A
+              def foo(x, a:, b: 2)
+                super
+              end
+            end
+
+            B.new.foo(0, a: 1)
+        ");
+
+        let hir = hir_string_proc("B.new.method(:foo)");
+        assert!(!hir.contains("InvokeSuper "), "Expected an optimized InvokeSuper but got:\n{hir}");
+        assert_snapshot!(hir, @"
+        fn foo@<compiled>:7:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :x@0x1000
+          v4:BasicObject = LoadField v2, :a@0x1001
+          v5:BasicObject = LoadField v2, :b@0x1002
+          v6:BasicObject = LoadField v2, :<empty>@0x1003
+          Jump bb3(v1, v3, v4, v5, v6)
+        bb2():
+          EntryPoint JIT(0)
+          v9:BasicObject = LoadArg :self@0
+          v10:BasicObject = LoadArg :x@1
+          v11:BasicObject = LoadArg :a@2
+          v12:BasicObject = LoadArg :b@3
+          v13:BasicObject = LoadArg :<empty>@4
+          Jump bb3(v9, v10, v11, v12, v13)
+        bb3(v15:BasicObject, v16:BasicObject, v17:BasicObject, v18:BasicObject, v19:BasicObject):
+          v25:StaticSymbol[:a] = Const Value(VALUE(0x1008))
+          v28:StaticSymbol[:b] = Const Value(VALUE(0x1010))
+          v31:HashExact = NewHash v25: v17, v28: v18
+          PatchPoint NoEPEscape(foo)
+          PatchPoint MethodRedefined(A@0x1018, foo@0x1020, cme:0x1028)
+          v44:CPtr = GetEP 0
+          v45:RubyValue = LoadField v44, :VM_ENV_DATA_INDEX_ME_CREF@0x1050
+          v46:RubyValue = GuardMethodEntry v45, Value(VALUE(0x1058))
+          v47:RubyValue = LoadField v44, :VM_ENV_DATA_INDEX_SPECVAL@0x1060
+          v48:FalseClass = GuardBitEquals v47, Value(false) recompile
+          v49:Fixnum[0] = Const Value(0)
+          PushInlineFrame :foo, v15 (0x1068), num_args=4
+          v64:ArrayExact = NewArray v16, v17, v18
+          PopInlineFrame
+          CheckInterrupts
+          Return v64
+        ");
+    }
+
+    #[test]
+    fn test_zsuper_with_keyword_params_to_forwardable_remains_invokesuper() {
+        eval("
+            class A
+              def foo(...) = bar(...)
+              def bar(x, k: nil) = [x, k]
+            end
+            class B < A
+              def foo(x, k: nil) = super
+            end
+
+            B.new.foo(0, k: 1)
+        ");
+
+        assert_snapshot!(hir_string_proc("B.new.method(:foo)"), @"
+        fn foo@<compiled>:7:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :x@0x1000
+          v4:BasicObject = LoadField v2, :k@0x1001
+          v5:BasicObject = LoadField v2, :<empty>@0x1002
+          Jump bb3(v1, v3, v4, v5)
+        bb2():
+          EntryPoint JIT(0)
+          v8:BasicObject = LoadArg :self@0
+          v9:BasicObject = LoadArg :x@1
+          v10:BasicObject = LoadArg :k@2
+          v11:BasicObject = LoadArg :<empty>@3
+          Jump bb3(v8, v9, v10, v11)
+        bb3(v13:BasicObject, v14:BasicObject, v15:BasicObject, v16:BasicObject):
+          v22:StaticSymbol[:k] = Const Value(VALUE(0x1008))
+          v25:HashExact = NewHash v22: v15
+          PatchPoint NoEPEscape(foo)
+          v29:BasicObject = InvokeSuper v13, 0x1010, v14, v25 # SendFallbackReason: Complex argument passing
+          PatchPoint NoEPEscape(foo)
+          CheckInterrupts
+          Return v29
+        ");
+    }
+
+    #[test]
     fn test_invokesuper_with_blockarg_remains_invokesuper() {
         eval("
             class A
