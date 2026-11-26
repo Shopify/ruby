@@ -600,6 +600,16 @@ rb_zjit_array_aref_with_adjusted_index(VALUE ary, rb_len_t index, VALUE *out)
 
 rb_cref_t *rb_vm_get_cref(const VALUE *ep);
 
+// Return true if the ISEQ method entry `cme` runs with a lexical scope (cref) without refinements.
+// `using` activates refinements in a duplicate of the cref of its frame, so this doesn't change later.
+bool
+rb_zjit_iseq_method_unrefined_p(const rb_callable_method_entry_t *cme)
+{
+    if (cme->def->type != VM_METHOD_TYPE_ISEQ) return false;
+    const rb_cref_t *cref = cme->def->body.iseq.cref;
+    return cref && NIL_P(CREF_REFINEMENTS(cref));
+}
+
 // Return true if ZJIT records the lexical scope `cref`: no scope in it is pushed by eval, dynamic,
 // or a singleton class
 static bool
