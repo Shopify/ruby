@@ -99,6 +99,11 @@ pub struct IseqVersion {
 
     /// Whether this version is for a [`ResumeEntry`] rather than the start of the ISEQ.
     pub is_resume: bool,
+    /// JITFrames allocated for the JIT code of this version
+    pub jit_frames: Vec<*mut JITFrame>,
+
+    /// Distinct ISEQs of `jit_frames` other than `iseq`, e.g. inlined callees. Few per version.
+    pub jit_frame_iseqs: Vec<IseqPtr>,
 }
 
 /// We use a raw pointer instead of Rc to save space for refcount
@@ -110,6 +115,16 @@ impl IseqVersion {
         self.status == IseqStatus::Invalidated
     }
 
+    /// Take ownership of a JITFrame used by the JIT code of this version
+    pub fn push_jit_frame(&mut self, jit_frame: *mut JITFrame) {
+        self.jit_frames.push(jit_frame);
+        let iseq = unsafe { (*jit_frame).iseq };
+        if !iseq.is_null() && iseq != self.iseq && !self.jit_frame_iseqs.contains(&iseq) {
+            self.jit_frame_iseqs.push(iseq);
+            VALUE::from(self.iseq).write_barrier(VALUE::from(iseq));
+        }
+    }
+
     /// Allocate a new IseqVersion to be compiled
     pub fn new(iseq: IseqPtr) -> IseqVersionRef {
         let version = Self {
@@ -119,6 +134,8 @@ impl IseqVersion {
             outgoing: vec![],
             incoming: vec![],
             is_resume: false,
+            jit_frames: vec![],
+            jit_frame_iseqs: vec![],
         };
         let version_ptr = Box::into_raw(Box::new(version));
         NonNull::new(version_ptr).expect("no null from Box")

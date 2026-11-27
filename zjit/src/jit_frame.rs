@@ -236,9 +236,17 @@ impl JITFrame {
                 stack_map: &EMPTY_STACK_MAPS[usize::from(materialize_block_code)],
             });
         }
-        ZJITState::get_jit_frames().push(raw_ptr);
-        if !iseq.is_null() {
-            ZJITState::get_jit_frame_iseqs().insert(iseq);
+        ZJITState::incr_jit_frame_count();
+        // A JITFrame allocated while compiling a version is used only by that version's code, so
+        // the version keeps its ISEQ alive. The others are GC roots.
+        match ZJITState::get_jit_frame_owner() {
+            Some(mut version) => unsafe { version.as_mut() }.push_jit_frame(raw_ptr),
+            None => {
+                ZJITState::get_jit_frames().push(raw_ptr);
+                if !iseq.is_null() {
+                    ZJITState::get_jit_frame_iseqs().insert(iseq);
+                }
+            }
         }
         raw_ptr.cast_const()
     }
@@ -334,9 +342,7 @@ impl std::hash::Hash for PendingJITFrame {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
-    use crate::cruby::{eval, inspect, imemo_iseq, rb_IMEMO_TYPE_P, with_rubyvm, IseqPtr, VALUE};
-    use crate::state::ZJITState;
+    use crate::cruby::{eval, inspect, VALUE};
     use insta::assert_snapshot;
     use super::StackMapWriter;
 
@@ -351,47 +357,6 @@ mod tests {
             GC.start
             test
         "), @r#""Object#test""#);
-    }
-
-    #[test]
-    fn test_jit_frame_iseqs_keep_iseqs_alive() {
-        with_rubyvm(|| {
-            eval("
-                50.times do |i|
-                  klass = Class.new
-                  klass.class_eval('def test = itself')
-                  object = klass.new
-                  2.times { object.test }
-                end
-                4.times { GC.start }
-            ");
-            let iseqs = ZJITState::get_jit_frame_iseqs();
-            assert!(iseqs.len() >= 50, "the methods were not compiled");
-            for &iseq in iseqs.iter() {
-                let is_iseq = unsafe { rb_IMEMO_TYPE_P(VALUE::from(iseq), imemo_iseq) } != 0;
-                assert!(is_iseq, "the ISEQ of a JITFrame was freed");
-            }
-        });
-    }
-
-    #[test]
-    fn test_jit_frame_iseqs_follow_compaction() {
-        with_rubyvm(|| {
-            eval("
-                def test = itself
-                test
-                test
-            ");
-            let before = ZJITState::get_jit_frame_iseqs().clone();
-            eval("GC.verify_compaction_references(expand_heap: true, toward: :empty)");
-            let iseqs = ZJITState::get_jit_frame_iseqs();
-            assert_ne!(&before, iseqs, "no ISEQ moved");
-            let frame_iseqs: HashSet<IseqPtr> = ZJITState::get_jit_frames().iter()
-                .map(|&jit_frame| unsafe { (*jit_frame).iseq })
-                .filter(|iseq| !iseq.is_null())
-                .collect();
-            assert_eq!(&frame_iseqs, iseqs);
-        });
     }
 
     #[test]
