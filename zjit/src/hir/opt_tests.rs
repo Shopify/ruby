@@ -30994,4 +30994,54 @@ mod hir_opt_tests {
           Return v42
         ");
     }
+
+    #[test]
+    fn test_inline_large_nested_yield_block_return_becomes_return() {
+        // The block of yielder is larger than the inline threshold, but it's inlined since it
+        // yields to a block whose `return` can become a jump.
+        eval(r"
+            def each1 = yield 1
+            def yielder
+              each1 do |x|
+                y = x + 1; y = y + 1; y = y + 1; y = y + 1; y = y + 1; y = y + 1
+                yield y
+              end
+            end
+            def test = yielder { |y| return y }
+            test
+        ");
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:9:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          Jump bb3(v1)
+        bb2():
+          EntryPoint JIT(0)
+          v4:BasicObject = LoadArg :self@0
+          Jump bb3(v4)
+        bb3(v6:BasicObject):
+          PatchPoint MethodRedefined(#<Class:#<Object>>@0x1000, yielder@0x1008, cme:0x1010)
+          v18:ObjectSubclass[class_exact:#<Class:#<Object>>] = GuardType v6, ObjectSubclass[class_exact:#<Class:#<Object>>] recompile
+          PushInlineFrame :yielder, v18 (0x1038), num_args=0, block=0x1058
+          PatchPoint MethodRedefined(#<Class:#<Object>>@0x1000, each1@0x1078, cme:0x1080)
+          PushInlineFrame :each1, v18 (0x10a8), num_args=0, block=0x10c8
+          v42:Fixnum[1] = Const Value(1)
+          v44:CPtr = GetEP 0
+          v45:CInt64 = LoadField v44, :VM_ENV_DATA_INDEX_SPECVAL@0x10e8
+          v46:CInt64[-4] = Const CInt64(-4)
+          v47:CInt64 = IntAnd v45, v46
+          v118:BasicObject = LoadField v47, :captured_self@0x10e9
+          v119:NilClass = Const Value(nil)
+          PushInlineFrame <block>, v118 (0x10c8), captured=v47, num_args=1
+          v64:Fixnum[1] = Const Value(1)
+          PatchPoint MethodRedefined(Integer@0x10f0, +@0x10f8, cme:0x1100)
+          v172:Fixnum[7] = Const Value(7)
+          PatchPoint NoEPEscape(yielder)
+          PopInlineFrame
+          PopInlineFrame
+          PopInlineFrame
+          Return v172
+        ");
+    }
 }
