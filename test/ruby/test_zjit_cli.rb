@@ -189,6 +189,30 @@ class TestZJITCLI < Test::Unit::TestCase
     RUBY
   end
 
+  def test_zjit_enable_after_making_bmethod_from_literal_block
+    # dm is a bmethod whose ISEQ is the literal block that Runner#install is passed. Its `yield`
+    # goes to the block of the frame that made the Proc, not to the block that run() has now.
+    # ZJIT doesn't see the EP escape of run() while it's disabled, so it can inline run() later.
+    assert_separately(["--zjit", "--zjit-disable", "--zjit-call-threshold=2"], <<~'RUBY')
+      class Definer
+        def install(k, &blk) = (K.send(:define_method, :dm, &blk); :defined)
+      end
+      class Runner
+        def install(k) = (k.dm || yield)
+      end
+      class K
+        def run(helper) = helper.install(self) { yield 42 }
+      end
+      def test(k, n) = k.run(Runner.new) { |v| v + n }
+      k = K.new
+      k.run(Definer.new) { |v| v + 100 }
+
+      RubyVM::ZJIT.enable
+
+      assert_equal [142], Array.new(10) { |i| test(k, i) }.uniq
+    RUBY
+  end
+
   def test_zjit_disable
     assert_separately(["--zjit", "--zjit-disable"], <<~'RUBY')
       refute_predicate RubyVM::ZJIT, :enabled?

@@ -1533,6 +1533,222 @@ fn test_inline_block_return_skips_guard_in_inlined_local_method() {
 }
 
 #[test]
+fn test_inline_nested_yield_return() {
+    // The `yield` is in a block of the method that was passed the block, so the block is
+    // known from the inlined frames, and the `return` pops every frame in between.
+    with_inlining(|| {
+        assert_snapshot!(assert_inlines_throw("
+            def search(a) = a.each { |x| yield x }
+            def test(a)
+              search(a) { |x| return x if x.even? }
+              nil
+            end
+            test([1, 2])
+            test([1, 2])
+        ", "test([1, 2, 4])"), @"2");
+        assert_snapshot!(assert_compiles("test([1, 3])"), @"nil");
+    });
+}
+
+#[test]
+fn test_inline_nested_yield_return_from_inlined_local_method() {
+    with_inlining(|| {
+        assert_snapshot!(assert_inlines_throw("
+            def search(a) = a.each { |x| yield x }
+            def find(a) = search(a) { |x| return x if x.even? }
+            def test(a) = [find(a)]
+            test([1, 2])
+            test([1, 2])
+        ", "test([1, 2, 3])"), @"[2]");
+        assert_snapshot!(assert_compiles("test([1, 3])"), @"[[1, 3]]");
+    });
+}
+
+#[test]
+fn test_inline_nested_yield_return_fires_return_event_of_frame_in_between() {
+    // The `return` also unwinds yielder2's frame, whose return event a TracePoint targeted at it listens for
+    assert_snapshot!(inspect(r#"
+        events = []
+        def yielder2 = (yield; :after2)
+        def outer = (yielder2 { yield; :inner }; :outer_after)
+        def test(x) = (outer { return x * 2 }; :no)
+        tp = TracePoint.new(:return) { |tp| events << tp.method_id }
+        tp.enable(target: method(:yielder2))
+        test(3)
+        test(3)
+        result = test(3)
+        tp.disable
+        [result, events]
+    "#), @"[6, [:yielder2, :yielder2, :yielder2]]");
+}
+
+#[test]
+fn test_inline_nested_yield_break_and_next() {
+    // A `break` through a nested `yield` stays a throw, and `next` returns from the block.
+    with_inlining(|| {
+        eval("
+            def search(a) = a.map { |x| yield x }
+            def test(a) = search(a) { |x| break x * 10 if x == 2; next 0 if x == 1; x }
+            test([1, 3])
+            test([1, 3])
+        ");
+        assert_snapshot!(assert_compiles_allowing_exits("[test([1, 3]), test([1, 2, 3])]"), @"[[0, 3], 20]");
+    });
+}
+
+#[test]
+fn test_inline_nested_yield_return_runs_ensure_in_between() {
+    // The ensure clause in the block between the `yield` and the yielder must run, so the
+    // return stays a throw.
+    with_inlining(|| {
+        eval("
+            def search(a, log)
+              a.each do |x|
+                begin
+                  yield x
+                ensure
+                  log << x
+                end
+              end
+            end
+            def test(a, log)
+              search(a, log) { |x| return x if x.even? }
+              nil
+            end
+            test([1, 2], [])
+            test([1, 2], [])
+        ");
+        assert_snapshot!(assert_compiles_allowing_exits("log = []; [test([1, 2, 3], log), log]"), @"[2, [1, 2]]");
+    });
+}
+
+#[test]
+fn test_inline_nested_yield_from_for_loop() {
+    // A `for` body is a block whose only parameter takes a yielded Array as is.
+    with_inlining(|| {
+        eval(r#"
+            def each_row(rows)
+              for kv in rows
+                yield kv
+              end
+            end
+            def test(rows)
+              out = []
+              each_row(rows) { |kv| out << [kv[0], kv[1]]; return out if kv[0] == "C" }
+              nil
+            end
+            test([["A", 1.5], ["C", 2.5]])
+            test([["A", 1.5], ["C", 2.5]])
+        "#);
+        assert_snapshot!(assert_compiles_allowing_exits(r#"test([["A", 1.5], ["C", 2.5]])"#), @r#"[["A", 1.5], ["C", 2.5]]"#);
+    });
+}
+
+#[test]
+fn test_inline_nested_yield_of_array_to_block_params() {
+    with_inlining(|| {
+        eval("
+            def each_row(rows) = rows.each { |row| yield row }
+            def one(rows) = (each_row(rows) { |a| return a if a }; nil)
+            def two(rows) = (each_row(rows) { |a, b| return [a, b] if a }; nil)
+            def comma(rows) = (each_row(rows) { |a,| return a if a }; nil)
+            def run = [one([[1, 2]]), two([[1, 2]]), comma([[1, 2]]), two([1])]
+            run
+            run
+        ");
+        assert_snapshot!(assert_compiles_allowing_exits("run"), @"[[1, 2], [1, 2], 1, [1, nil]]");
+    });
+}
+
+#[test]
+fn test_inline_nested_yield_to_lambda() {
+    // A lambda passed as the block is not a literal block, so `return` returns from the lambda.
+    with_inlining(|| {
+        eval("
+            def search(a) = a.each { |x| yield x }
+            def test(a)
+              r = []
+              search(a, &->(x) { r << x; return x if x.even? })
+              search(a) { |x| return [r, x] if x.even? }
+            end
+            test([1, 2])
+            test([1, 2])
+        ");
+        assert_snapshot!(assert_compiles_allowing_exits("test([1, 2, 3])"), @"[[1, 2, 3], 2]");
+    });
+}
+
+#[test]
+fn test_inline_nested_yield_return_runs_ensure_of_method_in_between() {
+    // ensure_yielder's ensure clause covers its `yield`, and its frame is between the block that
+    // returns and search(), so the return stays a throw.
+    with_inlining(|| {
+        eval("
+            def ensure_yielder(log)
+              yield
+            ensure
+              log << :ensure
+            end
+            def search(log) = ensure_yielder(log) { yield 2 }
+            def test(log)
+              search(log) { |x| return x if x.even? }
+              nil
+            end
+            test([])
+            test([])
+        ");
+        assert_snapshot!(assert_compiles_allowing_exits("log = []; [test(log), log]"), @"[2, [:ensure]]");
+    });
+}
+
+#[test]
+fn test_inline_nested_yield_with_keyword_argument() {
+    // `yield k: x` passes a Hash to a block without keyword parameters, so it's not a direct call
+    with_inlining(|| {
+        eval("
+            def search(a) = a.each { |x| yield k: x }
+            def test(a) = (r = []; search(a) { |h| r << h }; r)
+            test([1])
+            test([1])
+        ");
+        assert_snapshot!(assert_compiles_allowing_exits("test([1, 2])"), @"[{k: 1}, {k: 2}]");
+    });
+}
+
+#[test]
+fn test_inline_nested_yield_after_ep_escape_in_block() {
+    // The block of `tap` takes a Binding of the block that yields, which escapes the EP of search()
+    // too and replaces its block handler with a Proc. The `yield` must not read it as a captured block.
+    with_inlining(|| {
+        assert_snapshot!(inspect("
+            def yielder = yield
+            def search = yielder { 1.tap { $b = binding if $escape }; yield 7 }
+            def test(n) = search { |v| v + n }
+            test(1)
+            test(1)
+            $escape = true
+            [test(1), test(2)]
+        "), @"[8, 9]");
+    });
+}
+
+#[test]
+fn test_inline_nested_yield_after_ep_escape_in_method() {
+    // Same, but the EP of search() escapes before it calls the method that yields to its block
+    with_inlining(|| {
+        assert_snapshot!(inspect("
+            def yielder = yield
+            def search = (1.tap { $b = binding if $escape }; yielder { yield 7 })
+            def test(n) = search { |v| v + n }
+            test(1)
+            test(1)
+            $escape = true
+            [test(1), test(2)]
+        "), @"[8, 9]");
+    });
+}
+
+#[test]
 fn test_inline_large_block_with_return() {
     // The block is larger than the inline threshold, but it's inlined since its `return`
     // can skip a `throw`.

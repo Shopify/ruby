@@ -30901,4 +30901,97 @@ mod hir_opt_tests {
           Throw TAG_RETURN, v92
         ");
     }
+
+    #[test]
+    fn test_inline_nested_yield_return_stays_throw_when_frame_in_between_traced() {
+        // A TracePoint targeted at yielder2 listens for the return event of a frame that the `return` unwinds
+        eval(r"
+            def yielder2 = (yield; :after2)
+            def outer = (yielder2 { yield; :inner }; :outer_after)
+            def test(x) = (outer { return x * 2 }; :no)
+            TracePoint.new(:return) {}.enable(target: method(:yielder2))
+            test(1)
+        ");
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:4:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :x@0x1000
+          Jump bb3(v1, v3)
+        bb2():
+          EntryPoint JIT(0)
+          v6:BasicObject = LoadArg :self@0
+          v7:BasicObject = LoadArg :x@1
+          Jump bb3(v6, v7)
+        bb3(v9:BasicObject, v10:BasicObject):
+          v15:CPtr = LoadSP
+          StoreField v15, :x@0x1000, v10
+          PatchPoint MethodRedefined(#<Class:#<Object>>@0x1008, outer@0x1010, cme:0x1018)
+          v30:ObjectSubclass[class_exact:#<Class:#<Object>>] = GuardType v9, ObjectSubclass[class_exact:#<Class:#<Object>>] recompile
+          PushInlineFrame :outer, v30 (0x1040), num_args=0, block=0x1060
+          PatchPoint MethodRedefined(#<Class:#<Object>>@0x1008, yielder2@0x1080, cme:0x1088)
+          PushInlineFrame :yielder2, v30 (0x10b0), num_args=0, block=0x10d0
+          v57:CPtr = GetEP 0
+          v58:CInt64 = LoadField v57, :VM_ENV_DATA_INDEX_SPECVAL@0x10f0
+          v59:CInt64[-4] = Const CInt64(-4)
+          v60:CInt64 = IntAnd v58, v59
+          v89:BasicObject = LoadField v60, :captured_self@0x10f1
+          PushInlineFrame <block>, v89 (0x10d0), captured=v60, num_args=0
+          PatchPoint NoEPEscape(outer)
+          v78:CPtr = GetEP 1
+          v79:CInt64 = LoadField v78, :VM_ENV_DATA_INDEX_SPECVAL@0x10f0
+          v80:CInt64[-4] = Const CInt64(-4)
+          v81:CInt64 = IntAnd v79, v80
+          v110:BasicObject = LoadField v81, :captured_self@0x10f1
+          PushInlineFrame <block>, v110 (0x1060), captured=v81, num_args=0
+          v101:CPtr = GetEP 1
+          v102:BasicObject = LoadField v101, :x@0x10f2
+          v104:Fixnum[2] = Const Value(2)
+          PatchPoint MethodRedefined(Integer@0x10f8, *@0x1100, cme:0x1108)
+          v117:Fixnum = GuardType v102, Fixnum recompile
+          v118:Fixnum = FixnumMult v117, v104
+          Throw TAG_RETURN, v118
+        ");
+    }
+
+    #[test]
+    fn test_inline_nested_yield_return_becomes_return() {
+        eval(r"
+            def each1 = yield 1
+            def yielder = each1 { |x| yield x }
+            def test = yielder { |x| return x }
+            test
+        ");
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:4:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          Jump bb3(v1)
+        bb2():
+          EntryPoint JIT(0)
+          v4:BasicObject = LoadArg :self@0
+          Jump bb3(v4)
+        bb3(v6:BasicObject):
+          PatchPoint MethodRedefined(#<Class:#<Object>>@0x1000, yielder@0x1008, cme:0x1010)
+          v18:ObjectSubclass[class_exact:#<Class:#<Object>>] = GuardType v6, ObjectSubclass[class_exact:#<Class:#<Object>>] recompile
+          PushInlineFrame :yielder, v18 (0x1038), num_args=0, block=0x1058
+          PatchPoint MethodRedefined(#<Class:#<Object>>@0x1000, each1@0x1078, cme:0x1080)
+          PushInlineFrame :each1, v18 (0x10a8), num_args=0, block=0x10c8
+          v42:Fixnum[1] = Const Value(1)
+          v44:CPtr = GetEP 0
+          v45:CInt64 = LoadField v44, :VM_ENV_DATA_INDEX_SPECVAL@0x10e8
+          v46:CInt64[-4] = Const CInt64(-4)
+          v47:CInt64 = IntAnd v45, v46
+          v74:BasicObject = LoadField v47, :captured_self@0x10e9
+          PushInlineFrame <block>, v74 (0x10c8), captured=v47, num_args=1
+          PatchPoint NoEPEscape(yielder)
+          PopInlineFrame
+          PopInlineFrame
+          PopInlineFrame
+          Return v42
+        ");
+    }
 }
