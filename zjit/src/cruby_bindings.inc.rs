@@ -2116,6 +2116,7 @@ pub type rb_iseq_callback = ::std::option::Option<
 pub const ISEQ_BODY_OFFSET_PARAM: zjit_struct_offsets = 16;
 pub const ISEQ_BODY_OFFSET_OUTER_VARIABLES: zjit_struct_offsets = 200;
 pub const RUBY_OFFSET_THREAD_RACTOR: zjit_struct_offsets = 24;
+pub const RUBY_OFFSET_SVAR_CREF_OR_ME: zjit_struct_offsets = 8;
 pub type zjit_struct_offsets = u32;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
