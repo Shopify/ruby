@@ -4217,12 +4217,13 @@ c_callable! {
                 && iseq_self_is_heap_object(iseq, unsafe { (*cme).owner });
             let last_status = payload.versions.last().map(|version| &unsafe { version.as_ref() }.status);
             let compile_error = match last_status {
-                Some(IseqStatus::CantCompile(err)) => Some(err),
-                _ if !can_start_compile() => Some(&CompileError::OutOfMemory),
+                // Checked first: running the callee in the interpreter needs the native stack too
                 _ if native_stack_full => {
                     incr_counter!(skipped_native_stack_full);
                     Some(&CompileError::NativeStackTooLarge)
                 },
+                Some(IseqStatus::CantCompile(err)) => Some(err),
+                _ if !can_start_compile() => Some(&CompileError::OutOfMemory),
                 _ => None,
             };
             if let Some(compile_error) = compile_error {
@@ -4230,7 +4231,7 @@ c_callable! {
                 unsafe { Rc::increment_strong_count(iseq_call_ptr as *const IseqCall); }
 
                 prepare_for_exit(iseq, cfp, sp, argc, num_opts_filled, Some(compile_error));
-                return ZJITState::get_materialize_exit_trampoline_with_counter().raw_ptr(cb);
+                return stub_fallback_for_compile_error(compile_error).raw_ptr(cb);
             }
 
             // Exit to the interpreter until the callee ISEQ collects enough profiles.
@@ -4254,7 +4255,7 @@ c_callable! {
                 unsafe { Rc::increment_strong_count(iseq_call_ptr as *const IseqCall); }
 
                 prepare_for_exit(iseq, cfp, sp, argc, num_opts_filled, Some(&compile_error));
-                ZJITState::get_materialize_exit_trampoline_with_counter()
+                stub_fallback_for_compile_error(&compile_error)
             });
             cb.mark_all_executable();
             code_ptr.raw_ptr(cb)
@@ -4286,6 +4287,23 @@ c_callable! {
             }
             code_ptr
         })
+    }
+}
+
+/// Where a function stub sends a call whose callee can't be compiled. The frame has been prepared
+/// for the interpreter by prepare_for_exit().
+///
+/// Most compile errors don't go away by retrying: the ISEQ is CantCompile, or the code region is
+/// full. Exiting the caller for them would make every later call from the caller's JIT code hit the
+/// stub and exit the caller again, so run just the callee in the interpreter and return its result
+/// to the caller. A full native stack is transient, so that one still exits the caller, letting the
+/// interpreter unwind or raise SystemStackError.
+fn stub_fallback_for_compile_error(compile_error: &CompileError) -> CodePtr {
+    if matches!(compile_error, CompileError::NativeStackTooLarge) {
+        ZJITState::get_materialize_exit_trampoline_with_counter()
+    } else {
+        incr_counter!(function_stub_interp_after_compile_error);
+        ZJITState::get_exec_callee_trampoline()
     }
 }
 
@@ -4451,6 +4469,37 @@ pub fn gen_exit_trampoline(cb: &mut CodeBlock) -> Result<CodePtr, CompileError> 
     asm.compile(cb).map(|(code_ptr, gc_offsets)| {
         assert_eq!(gc_offsets.len(), 0);
         perf::register_current_code_range(cb, "exit trampoline", code_ptr);
+        code_ptr
+    })
+}
+
+/// Generate the trampoline that a function stub jumps to in order to run the callee in the
+/// interpreter. Like the compiled callee would, it returns the callee's result to the JIT-to-JIT
+/// call, with the callee frame popped, so that the caller keeps running its JIT code.
+pub fn gen_exec_callee_trampoline(cb: &mut CodeBlock) -> Result<CodePtr, CompileError> {
+    unsafe extern "C" {
+        fn rb_zjit_exec_callee_frame(ec: EcPtr) -> VALUE;
+    }
+
+    let mut asm = Assembler::new();
+    asm.new_block_without_id("exec_callee_trampoline");
+    asm.frame_setup(&[]); // like the entry of a compiled callee
+
+    asm_comment!(asm, "run the callee frame in the interpreter");
+    let ret = asm_ccall!(asm, rb_zjit_exec_callee_frame, EC);
+
+    // The interpreter has popped the callee frame and set ec->cfp. Pop it from CFP like gen_return().
+    asm_comment!(asm, "pop stack frame");
+    let incr_cfp = asm.add(CFP, RUBY_SIZEOF_CONTROL_FRAME.into());
+    asm.mov(CFP, incr_cfp);
+
+    asm.load_into(C_RET_OPND, ret);
+    asm.frame_teardown(&[]);
+    asm.cret(C_RET_OPND);
+
+    asm.compile(cb).map(|(code_ptr, gc_offsets)| {
+        assert_eq!(gc_offsets.len(), 0);
+        perf::register_current_code_range(cb, "exec_callee trampoline", code_ptr);
         code_ptr
     })
 }
