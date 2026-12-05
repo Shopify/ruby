@@ -3485,6 +3485,7 @@ impl Function {
     /// Dispatch `yield` to a known ISEQ block without guarding tag or ISEQ. When the enclosing method is
     /// inlined and the caller passed a literal block, [`Insn::PushInlineFrame`] wrote that exact
     /// block into this frame's EP from a compile-time constant, so both guards are unnecessary.
+    /// An EP escape replaces that block with a Proc, which the caller covers with a NoEPEscape patch point.
     fn push_invoke_block_iseq_direct(&mut self, block: BlockId, block_iseq: IseqPtr, level: u32, args: Vec<InsnId>, state: InsnId) -> InsnId {
         let ep = self.get_ep(block, level);
         let block_handler = self.load_ep_env_field(block, ep, FieldName::VM_ENV_DATA_INDEX_SPECVAL, VM_ENV_DATA_INDEX_SPECVAL, types::CInt64);
@@ -9616,12 +9617,18 @@ fn insn_idx_at_offset(idx: u32, offset: i64) -> u32 {
 
 struct BytecodeInfo {
     jump_targets: Vec<u32>,
+    /// Index of the first non-leaf instruction, which may escape the EP
+    first_ep_escape_idx: Option<u32>,
+    /// Whether a branch jumps backward, which may run that instruction again before an earlier one
+    has_backward_branch: bool,
 }
 
 fn compute_bytecode_info(iseq: *const rb_iseq_t, opt_table: &[u32]) -> BytecodeInfo {
     let iseq_size = unsafe { get_iseq_encoded_size(iseq) };
     let mut insn_idx = 0;
     let mut jump_targets: HashSet<u32> = opt_table.iter().copied().collect();
+    let mut first_ep_escape_idx = None;
+    let mut has_backward_branch = false;
     while insn_idx < iseq_size {
         // Get the current pc and opcode
         let pc = unsafe { rb_iseq_pc_at_idx(iseq, insn_idx) };
@@ -9637,12 +9644,18 @@ fn compute_bytecode_info(iseq: *const rb_iseq_t, opt_table: &[u32]) -> BytecodeI
         let opcode: u32 = unsafe { rb_zjit_insn_to_bare_insn(rb_iseq_opcode_at_pc(iseq, pc)) }
             .try_into()
             .unwrap();
+        if first_ep_escape_idx.is_none() && invalidates_locals(opcode, unsafe { pc.offset(1) }) {
+            first_ep_escape_idx = Some(insn_idx);
+        }
+        let current_idx = insn_idx;
         insn_idx += insn_len(opcode as usize);
         match opcode {
             YARVINSN_branchunless | YARVINSN_jump | YARVINSN_branchif | YARVINSN_branchnil
             | YARVINSN_branchunless_without_ints | YARVINSN_jump_without_ints | YARVINSN_branchif_without_ints | YARVINSN_branchnil_without_ints => {
                 let offset = get_arg(pc, 0).as_i64();
-                jump_targets.insert(insn_idx_at_offset(insn_idx, offset));
+                let target = insn_idx_at_offset(insn_idx, offset);
+                has_backward_branch |= target <= current_idx;
+                jump_targets.insert(target);
             }
             YARVINSN_opt_new => {
                 let offset = get_arg(pc, 1).as_i64();
@@ -9658,7 +9671,7 @@ fn compute_bytecode_info(iseq: *const rb_iseq_t, opt_table: &[u32]) -> BytecodeI
     }
     let mut result = jump_targets.into_iter().collect::<Vec<_>>();
     result.sort();
-    BytecodeInfo { jump_targets: result }
+    BytecodeInfo { jump_targets: result, first_ep_escape_idx, has_backward_branch }
 }
 
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -9989,7 +10002,7 @@ fn add_iseq_to_hir(
     let seen_ep_escape = iseq_seen_ep_escape(iseq);
     let ep_escaped = ep_starts_escaped || seen_ep_escape;
 
-    let BytecodeInfo { jump_targets } = compute_bytecode_info(iseq, &jit_entry_insns);
+    let BytecodeInfo { jump_targets, first_ep_escape_idx, has_backward_branch } = compute_bytecode_info(iseq, &jit_entry_insns);
 
     let compile_jit_entries = matches!(mode, AddIseqMode::Standalone) && iseq_supports_jit_entry(iseq);
 
@@ -11429,6 +11442,13 @@ fn add_iseq_to_hir(
                     } else { None };
 
                     let result = if let Some(block_iseq) = inlined_known_block {
+                        // A call before this `yield` may have escaped the EP and replaced the block handler
+                        // with a Proc. A frame with locals has this patch point after every such call already.
+                        let ep_may_escape = has_backward_branch
+                            || first_ep_escape_idx.is_some_and(|idx| idx.to_usize() < exit_state.insn_idx);
+                        if state.locals.is_empty() && ep_may_escape {
+                            fun.push_insn(block, Insn::PatchPoint { invariant: Invariant::NoEPEscape(iseq), state: exit_id });
+                        }
                         fun.push_invoke_block_iseq_direct(block, block_iseq, 0, args, exit_id)
                     } else if inlined_blockarg_proc {
                         // TODO: Specialize a known BlockArgProc. InvokeBlockIseqDirect assumes a non-lambda

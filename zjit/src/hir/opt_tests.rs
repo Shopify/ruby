@@ -2885,9 +2885,9 @@ mod hir_opt_tests {
           PatchPoint MethodRedefined(#<Class:#<Object>>@0x1000, foo@0x1008, cme:0x1010)
           PatchPoint StableConstantNames(0x1038, CALL_BLOCK)
           v28:ObjectSubclass[class_exact:#<Class:#<Object>>] = GuardType v6, ObjectSubclass[class_exact:#<Class:#<Object>>] recompile
-          v134:NilClass = Const Value(nil)
+          v137:NilClass = Const Value(nil)
           CheckInterrupts
-          Return v134
+          Return v137
         ");
     }
 
@@ -5337,6 +5337,38 @@ mod hir_opt_tests {
           PopInlineFrame
           CheckInterrupts
           Return v45
+        ");
+    }
+
+    #[test]
+    fn test_specialize_inlined_yield_after_call() {
+        eval("
+            def foo = (itself; yield 1)
+            def test = foo { |x| x + 1 }
+            test
+            test
+        ");
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:3:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          Jump bb3(v1)
+        bb2():
+          EntryPoint JIT(0)
+          v4:BasicObject = LoadArg :self@0
+          Jump bb3(v4)
+        bb3(v6:BasicObject):
+          PatchPoint MethodRedefined(#<Class:#<Object>>@0x1000, foo@0x1008, cme:0x1010)
+          PatchPoint MethodRedefined(#<Class:#<Object>>@0x1000, itself@0x1038, cme:0x1040)
+          PatchPoint NoEPEscape(foo)
+          PatchPoint MethodRedefined(Integer@0x1068, +@0x1070, cme:0x1078)
+          v18:ObjectSubclass[class_exact:#<Class:#<Object>>] = GuardType v6, ObjectSubclass[class_exact:#<Class:#<Object>>] recompile
+          PushInlineFrame :foo, v18 (0x10a0), num_args=0, block=0x10c0
+          v70:Fixnum[2] = Const Value(2)
+          PopInlineFrame
+          CheckInterrupts
+          Return v70
         ");
     }
 
