@@ -3073,9 +3073,9 @@ mod hir_opt_tests {
           PushInlineFrame :foo, v28 (0x1038), num_args=0, block=0x1058
           PatchPoint StableConstantNames(0x1078, CALL_BLOCK)
           PopInlineFrame
-          v134:NilClass = Const Value(nil)
+          v137:NilClass = Const Value(nil)
           CheckInterrupts
-          Return v134
+          Return v137
         ");
     }
 
@@ -5544,6 +5544,47 @@ mod hir_opt_tests {
           PopInlineFrame
           CheckInterrupts
           Return v45
+        ");
+    }
+
+    #[test]
+    fn test_specialize_inlined_yield_after_call() {
+        eval("
+            def foo = (itself; yield 1)
+            def test = foo { |x| x + 1 }
+            test
+            test
+        ");
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:3:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          Jump bb3(v1)
+        bb2():
+          EntryPoint JIT(0)
+          v4:BasicObject = LoadArg :self@0
+          Jump bb3(v4)
+        bb3(v6:BasicObject):
+          PatchPoint MethodRedefined(#<Class:#<Object>>@0x1000, foo@0x1008, cme:0x1010)
+          v18:ObjectSubclass[class_exact:#<Class:#<Object>>] = GuardType v6, ObjectSubclass[class_exact:#<Class:#<Object>>] recompile
+          PushInlineFrame :foo, v18 (0x1038), num_args=0, block=0x1058
+          PatchPoint MethodRedefined(#<Class:#<Object>>@0x1000, itself@0x1078, cme:0x1080)
+          v29:Fixnum[1] = Const Value(1)
+          PatchPoint NoEPEscape(foo)
+          v32:CPtr = GetEP 0
+          v33:CInt64 = LoadField v32, :VM_ENV_DATA_INDEX_SPECVAL@0x10a8
+          v34:CInt64[-4] = Const CInt64(-4)
+          v35:CInt64 = IntAnd v33, v34
+          v61:BasicObject = LoadField v35, :captured_self@0x10a9
+          PushInlineFrame <block>, v61 (0x1058), captured=v35, num_args=1
+          v54:Fixnum[1] = Const Value(1)
+          PatchPoint MethodRedefined(Integer@0x10b0, +@0x10b8, cme:0x10c0)
+          v70:Fixnum[2] = Const Value(2)
+          PopInlineFrame
+          PopInlineFrame
+          CheckInterrupts
+          Return v70
         ");
     }
 
