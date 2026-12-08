@@ -7,7 +7,7 @@ use crate::cast::IntoUsize;
 use crate::codegen::max_iseq_versions;
 use crate::cruby::*;
 use crate::hir::{Insn, iseq_to_hir};
-use crate::options::{CallThreshold, disable_hir_opt, get_option, rb_zjit_prepare_options, set_call_threshold, set_exec_mem_bytes, set_inline_threshold, set_max_versions, set_mem_bytes, set_num_exits_until_invalidate};
+use crate::options::{CallThreshold, disable_hir_opt, enable_zjit_stats, get_option, rb_zjit_prepare_options, set_call_threshold, set_exec_mem_bytes, set_inline_threshold, set_max_versions, set_mem_bytes, set_num_exits_until_invalidate};
 use crate::payload::IseqVersion;
 use crate::hir::tests::hir_build_tests::assert_contains_opcode;
 use crate::payload::*;
@@ -2308,6 +2308,64 @@ fn test_compile_over_mem_size_by_temporary_memory_keeps_compiling() {
         RubyVM::ZJIT.stats[:compiled_iseq_count] - compiled
     "#), @"2");
     assert!(unsafe { crate::state::rb_zjit_compiling_p });
+}
+
+#[test]
+fn test_stub_hit_keeps_gc_enabled_only_for_uncompilable_callees() {
+    set_mem_bytes(1024 * 1024);
+    set_inline_threshold(0);
+    set_call_threshold(2);
+    enable_zjit_stats();
+    assert_snapshot!(inspect(r#"
+        def skipped = RubyVM::ZJIT.stats[:function_stub_hit_without_gc_disable]
+        def oom_exits = RubyVM::ZJIT.stats[:compile_error_out_of_memory]
+
+        # Compile each kaller with a function stub for its callee, which stays uncompiled
+        bodies = ["n", "n", "n + 2", "::RubyVM::ZJIT.induce_compile_failure!; n + 3"]
+        bodies.each_with_index do |body, i|
+          eval "def callee#{i}(n) = (#{body})\ndef kaller#{i}(run) = run ? callee#{i}(1) : nil"
+          send(:"kaller#{i}", true)
+          3.times { send(:"kaller#{i}", false) }
+        end
+
+        # A callee that can still be compiled is compiled at its stub hit, with the GC disabled.
+        # That leaves the GC as it was: enabled, or disabled by the program.
+        before = skipped
+        5.times { kaller0(true) }
+        compilable = skipped - before
+        enabled_after = !GC.disable
+        5.times { kaller1(true) }
+        disabled_after = GC.enable
+
+        # A callee that failed to compile keeps the GC enabled while there is memory left
+        kaller3(true)
+        before = skipped
+        5.times { kaller3(true) }
+        cant_compile = skipped - before
+
+        # Use up the memory with big methods, so that callee2 won't be compiled. The first stub
+        # hit after that may still disable the GC to find out.
+        body = (0...400).map { |k| "u#{k} = #{k} + n" }.join("\n")
+        10.times do |i|
+          eval "def big#{i}(n)\n#{body}\nu399\nend"
+          3.times { send(:"big#{i}", 1) }
+        end
+        kaller2(true)
+
+        # Stub hits on the callee that won't be compiled keep the GC enabled. No GC runs in that
+        # path even under GC.stress (a debug assertion checks it).
+        before = skipped
+        GC.stress = true
+        results = 5.times.map { kaller2(true) }
+        GC.stress = false
+        one_ractor = skipped - before
+
+        # The same holds with a second Ractor, since the VM lock is still taken
+        Ractor.new { 1 }.value
+        before, exits_before = skipped, oom_exits
+        5.times { kaller2(true) }
+        [compilable, enabled_after, disabled_after, cant_compile, one_ractor, skipped - before, oom_exits - exits_before, results.uniq]
+    "#), @"[0, true, true, 5, 5, 5, 5, [3]]");
 }
 
 #[test]

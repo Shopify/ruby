@@ -159,6 +159,7 @@ make_counters! {
         jit_frame_heap_bytes,
         jit_frame_stack_map_bytes,
         skipped_native_stack_full,
+        function_stub_hit_without_gc_disable,
 
         compile_time_ns,
         profile_time_ns,
