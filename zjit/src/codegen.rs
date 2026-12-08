@@ -17,7 +17,7 @@ use crate::invariants::{
     track_root_box_assumption, track_no_newobj_hook_assumption
 };
 use crate::gc::append_gc_offsets;
-use crate::payload::{IseqCodePtrs, IseqStatus, IseqVersion, IseqVersionRef, JITFrame, get_or_create_iseq_payload};
+use crate::payload::{IseqCodePtrs, IseqStatus, IseqVersion, IseqVersionRef, JITFrame, get_iseq_payload_ptr, get_or_create_iseq_payload};
 use crate::profile::reset_profiles_remaining;
 use crate::perf;
 use crate::state::{rb_zjit_compiling_p, ZJITState};
@@ -4002,7 +4002,17 @@ c_callable! {
             unsafe { rb_set_cfp_sp(cfp, sp) };
         }
 
-        with_vm_lock(src_loc!(), || {
+        // A callee that won't be compiled exits to the interpreter below without compiling anything. With
+        // a single Ractor that path needs no VM lock: it allocates no Ruby objects, so no GC can run in it,
+        // and taking the lock would call rb_gc_disable(), which finishes any lazy sweep, on every such call.
+        let skip_vm_lock = !unsafe { rb_jit_multi_ractor_p() } && {
+            let payload = get_iseq_payload_ptr(unsafe { &*(iseq_call_ptr as *const IseqCall) }.iseq.get());
+            let cant_compile = !payload.is_null() && matches!(
+                unsafe { &*payload }.versions.last().map(|version| &unsafe { version.as_ref() }.status),
+                Some(IseqStatus::CantCompile(_)));
+            cant_compile || ZJITState::get_code_block().has_dropped_bytes() || !unsafe { rb_zjit_compiling_p }
+        };
+        let stub_hit = || {
             // Re-create the Rc inside the VM lock because IseqCall's interior
             // mutability (Cell<IseqPtr>) requires exclusive access.
             let iseq_call = unsafe { Rc::from_raw(iseq_call_ptr as *const IseqCall) };
@@ -4138,7 +4148,8 @@ c_callable! {
             });
             cb.mark_all_executable();
             code_ptr.raw_ptr(cb)
-        })
+        };
+        if skip_vm_lock { stub_hit() } else { with_vm_lock(src_loc!(), stub_hit) }
     }
 }
 
