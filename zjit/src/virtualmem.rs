@@ -268,6 +268,10 @@ impl<A: Allocator> VirtualMemory<A> {
 
     /// Return true if write_byte() can allocate a new page
     pub fn can_allocate(&self) -> bool {
+        // A new page has to fit in the region as well as under --zjit-mem-size
+        if self.mapped_region_bytes + self.page_size_bytes > self.region_size_bytes {
+            return false;
+        }
         let memory_usage_bytes = self.mapped_region_bytes + zjit_alloc_bytes();
         let memory_limit_bytes = self.memory_limit_bytes.unwrap_or(self.region_size_bytes);
         memory_usage_bytes + self.page_size_bytes < memory_limit_bytes
@@ -429,6 +433,10 @@ pub mod tests {
     // Fictional architecture where each page is 4 bytes long
     const PAGE_SIZE: usize = 4;
     fn new_dummy_virt_mem() -> VirtualMemory<TestingAllocator> {
+        new_dummy_virt_mem_with_memory_limit(None)
+    }
+
+    fn new_dummy_virt_mem_with_memory_limit(memory_limit_bytes: Option<usize>) -> VirtualMemory<TestingAllocator> {
         unsafe {
             if crate::options::OPTIONS.is_none() {
                 crate::options::OPTIONS = Some(crate::options::Options::default());
@@ -444,7 +452,7 @@ pub mod tests {
             PAGE_SIZE.try_into().unwrap(),
             NonNull::new(mem_start as *mut u8).unwrap(),
             mem_size,
-            None,
+            memory_limit_bytes,
         )
     }
 
@@ -493,6 +501,20 @@ pub mod tests {
 
         let end_of_addr_space = CodePtr(u32::MAX);
         assert_eq!(Err(OutOfBounds), virt.write_byte(end_of_addr_space, 0));
+    }
+
+    #[test]
+    fn cannot_allocate_when_region_is_full_under_memory_limit() {
+        let mut virt = new_dummy_virt_mem_with_memory_limit(Some(usize::MAX / 2));
+        assert!(virt.can_allocate());
+
+        let second_to_last_page = virt.start_ptr().add_bytes(virt.virtual_region_size() - 2 * PAGE_SIZE);
+        virt.write_byte(second_to_last_page, 1).unwrap();
+        assert!(virt.can_allocate(), "the last page of the region is still free");
+
+        let last_page = virt.start_ptr().add_bytes(virt.virtual_region_size() - PAGE_SIZE);
+        virt.write_byte(last_page, 1).unwrap();
+        assert!(!virt.can_allocate(), "the region has no page left even though the memory limit is far");
     }
 
     #[test]

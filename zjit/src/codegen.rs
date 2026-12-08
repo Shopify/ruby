@@ -203,9 +203,7 @@ pub extern "C" fn rb_zjit_iseq_gen_entry_point(iseq: IseqPtr, ec: EcPtr, jit_exc
         let mut code_ptr = with_compile_time_stat(compile_time_ns, || gen_iseq_entry_point(cb, iseq, jit_exception));
 
         // If this compile ran out of executable memory, stop compiling so
-        // that the interpreter stops incrementing ISEQ call counters. It is
-        // set back to true in update_dropped_bytes() if memory becomes
-        // available again.
+        // that the interpreter stops incrementing ISEQ call counters.
         if matches!(&code_ptr, Err(CompileError::OutOfMemory)) {
             unsafe { rb_zjit_compiling_p = false; }
         }
@@ -4099,7 +4097,8 @@ c_callable! {
             let last_status = payload.versions.last().map(|version| &unsafe { version.as_ref() }.status);
             let compile_error = match last_status {
                 Some(IseqStatus::CantCompile(err)) => Some(err),
-                _ if cb.has_dropped_bytes() => Some(&CompileError::OutOfMemory),
+                // Once compiling has stopped (out of memory), run uncompiled callees in the interpreter
+                _ if cb.has_dropped_bytes() || !unsafe { rb_zjit_compiling_p } => Some(&CompileError::OutOfMemory),
                 _ if native_stack_full => {
                     incr_counter!(skipped_native_stack_full);
                     Some(&CompileError::NativeStackTooLarge)

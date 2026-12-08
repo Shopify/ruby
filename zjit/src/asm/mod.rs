@@ -6,7 +6,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::cell::RefCell;
 use std::mem;
-use crate::state::update_zjit_compiling;
+use crate::state::rb_zjit_compiling_p;
 use crate::virtualmem::*;
 
 // Lots of manual vertical alignment in there that rustfmt doesn't handle well.
@@ -238,15 +238,14 @@ impl CodeBlock {
         self.dropped_bytes
     }
 
-    /// Set dropped_bytes to false if the current zjit_alloc_bytes() + code_region_size
-    /// + page_size is below --zjit-mem-size.
+    /// Called when a compile runs out of memory. Stop compiling new code for good: the memory
+    /// that the failed compile releases afterwards is not room for another compile, which
+    /// would fail the same way. Set dropped_bytes back to false if a page can still be
+    /// allocated, so that existing code can still be patched.
     pub fn update_dropped_bytes(&mut self) {
+        unsafe { rb_zjit_compiling_p = false; }
         if self.mem_block.borrow().can_allocate() {
             self.dropped_bytes = false;
-
-            // Memory is available again, so let the interpreter resume
-            // triggering compilation.
-            update_zjit_compiling();
         }
     }
 
