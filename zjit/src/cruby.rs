@@ -1108,19 +1108,38 @@ pub fn with_vm_lock<F, R>(loc: SourceLocation, func: F) -> R
 where
     F: FnOnce() -> R + UnwindSafe,
 {
+    with_vm_lock_no_gc_disable(loc, || with_gc_disabled(func))
+}
+
+/// Run `func` with the GC disabled. [with_vm_lock] does this because:
+///   1. We create many transient Rust collections that hold VALUEs during compilation.
+///      It's extremely tricky to properly marked and reference update these, not to
+///      mention the overhead and ergonomics issues.
+///   2. If we yield to the GC while compiling, it re-enters our mark and update functions.
+///      This breaks `&mut` exclusivity since mark functions derive fresh `&mut` from statics
+///      while there is a stack frame below it that has an overlapping `&mut`. That's UB.
+///
+/// Disabling the GC also finishes any lazy sweep in progress (`rb_gc_disable()` runs `gc_rest()`).
+pub fn with_gc_disabled<F: FnOnce() -> R, R>(func: F) -> R {
+    let gc_disabled_pre_call = unsafe { rb_gc_disable() }.test();
+    let ret = func();
+    if !gc_disabled_pre_call {
+        unsafe { rb_gc_enable(); }
+    }
+    ret
+}
+
+/// Like [with_vm_lock], but leaves the GC enabled. Only use this when `func` allocates no Ruby
+/// objects (so no GC can run in it), or disables the GC itself with [with_gc_disabled] first.
+pub fn with_vm_lock_no_gc_disable<F, R>(loc: SourceLocation, func: F) -> R
+where
+    F: FnOnce() -> R + UnwindSafe,
+{
     let file = loc.file.as_ptr();
     let line = loc.line;
     let mut recursive_lock_level: c_uint = 0;
 
     unsafe { rb_jit_vm_lock_then_barrier(&mut recursive_lock_level, file, line) };
-    // Ensure GC is off while we have the VM lock because:
-    //   1. We create many transient Rust collections that hold VALUEs during compilation.
-    //      It's extremely tricky to properly marked and reference update these, not to
-    //      mention the overhead and ergonomics issues.
-    //   2. If we yield to the GC while compiling, it re-enters our mark and update functions.
-    //      This breaks `&mut` exclusivity since mark functions derive fresh `&mut` from statics
-    //      while there is a stack frame below it that has an overlapping `&mut`. That's UB.
-    let gc_disabled_pre_call = unsafe { rb_gc_disable() }.test();
 
     let ret = match catch_unwind(func) {
         Ok(result) => result,
@@ -1140,12 +1159,7 @@ where
         }
     };
 
-    unsafe {
-        if !gc_disabled_pre_call {
-            rb_gc_enable();
-        }
-        rb_jit_vm_unlock(&mut recursive_lock_level, file, line);
-    };
+    unsafe { rb_jit_vm_unlock(&mut recursive_lock_level, file, line) };
 
     ret
 }
