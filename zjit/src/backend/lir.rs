@@ -14,7 +14,7 @@ use crate::payload::IseqVersionRef;
 use crate::stats::{exit_counter_ptr, exit_counter_ptr_for_opcode, side_exit_counter, CompileError};
 use crate::virtualmem::CodePtr;
 use crate::asm::{CodeBlock, Label, LabelName};
-use crate::state::{ZJITState, rb_zjit_record_exit_stack};
+use crate::state::{ZJITState, rb_zjit_compiling_p, rb_zjit_record_exit_stack};
 use crate::cast::IntoUsize;
 
 /// LIR Block ID. Unique ID for each block, and also defined in LIR so
@@ -2947,13 +2947,12 @@ impl Assembler
         #[cfg(feature = "disasm")]
         let start_addr = cb.get_write_ptr();
         let alloc_regs = Self::get_alloc_regs();
-        let had_dropped_bytes = cb.has_dropped_bytes();
         let ret = self.compile_with_regs(cb, alloc_regs).inspect_err(|err| {
-            // If we use too much memory to compile the Assembler, it would set cb.dropped_bytes = true.
-            // To avoid failing future compilation by cb.has_dropped_bytes(), attempt to reset dropped_bytes with
-            // the current zjit_alloc_bytes() which may be decreased after self is dropped in compile_with_regs().
-            if *err == CompileError::OutOfMemory && !had_dropped_bytes {
-                cb.update_dropped_bytes();
+            // Once a compile runs out of memory, stop compiling for good, so that the interpreter also stops
+            // incrementing ISEQ call counters. The memory this compile frees afterwards is not room for
+            // another compile, which would fail the same way.
+            if *err == CompileError::OutOfMemory {
+                unsafe { rb_zjit_compiling_p = false; }
             }
         });
 

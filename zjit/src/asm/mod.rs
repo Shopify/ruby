@@ -6,7 +6,6 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::cell::RefCell;
 use std::mem;
-use crate::state::update_zjit_compiling;
 use crate::virtualmem::*;
 
 // Lots of manual vertical alignment in there that rustfmt doesn't handle well.
@@ -236,18 +235,6 @@ impl CodeBlock {
     /// Check if bytes have been dropped (unwritten because of insufficient space)
     pub fn has_dropped_bytes(&self) -> bool {
         self.dropped_bytes
-    }
-
-    /// Set dropped_bytes to false if the current zjit_alloc_bytes() + code_region_size
-    /// + page_size is below --zjit-mem-size.
-    pub fn update_dropped_bytes(&mut self) {
-        if self.mem_block.borrow().can_allocate() {
-            self.dropped_bytes = false;
-
-            // Memory is available again, so let the interpreter resume
-            // triggering compilation.
-            update_zjit_compiling();
-        }
     }
 
     /// Allocate a new label with a given name

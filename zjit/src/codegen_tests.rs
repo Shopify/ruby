@@ -6,7 +6,7 @@ use crate::backend::lir::Assembler;
 use crate::codegen::max_iseq_versions;
 use crate::cruby::*;
 use crate::hir::{Insn, iseq_to_hir};
-use crate::options::{CallThreshold, disable_hir_opt, get_option, rb_zjit_prepare_options, set_call_threshold, set_inline_threshold, set_max_versions, set_mem_bytes, set_num_exits_until_invalidate};
+use crate::options::{CallThreshold, disable_hir_opt, get_option, rb_zjit_prepare_options, set_call_threshold, set_inline_threshold, set_exec_mem_bytes, set_max_versions, set_mem_bytes, set_num_exits_until_invalidate};
 use crate::payload::IseqVersion;
 use crate::hir::tests::hir_build_tests::assert_contains_opcode;
 use crate::payload::*;
@@ -2008,6 +2008,66 @@ fn test_function_stub_exit_initializes_block_param() {
         # No block is passed, so the callee must see a nil block parameter.
         kaller(true)
     "#), @"true");
+}
+
+/// After a compile runs out of memory, neither function stub hits on callees that were never
+/// compiled nor methods that get hot later compile (and fail) again.
+const NO_COMPILES_AFTER_OOM: &str = r#"
+    body = (0...100).map { |k| "u#{k} = #{k} + n" }.join("\n")
+    20.times do |i|
+      eval "def callee#{i}(n)\n#{body}\nu99\nend"
+      eval "def kaller#{i}(run) = run ? callee#{i}(1) : nil"
+    end
+    # Run each callee once while its kaller is profiled, then compile the kaller with a function
+    # stub for the callee, which stays uncompiled
+    20.times { |i| send(:"kaller#{i}", true); 3.times { send(:"kaller#{i}", false) } }
+
+    # Compile big methods until a compile runs out of memory
+    i = 0
+    while RubyVM::ZJIT.stats[:failed_iseq_count] == 0 && i < 5000
+      eval "def big#{i}(n)\n#{body}\nu99\nend"
+      3.times { send(:"big#{i}", 1) }
+      i += 1
+    end
+    failed = RubyVM::ZJIT.stats[:failed_iseq_count]
+
+    results = 20.times.map { |i| 5.times.map { send(:"kaller#{i}", true) }.last }
+    5.times { |k| eval "def late#{k}(n)\n#{body}\nu99\nend"; 3.times { send(:"late#{k}", 1) } }
+    [failed > 0, RubyVM::ZJIT.stats[:failed_iseq_count] - failed, results.uniq]
+"#;
+
+#[test]
+fn test_stub_hit_oom_stops_compiling() {
+    set_mem_bytes(1024 * 1024);
+    set_inline_threshold(0);
+    set_call_threshold(2);
+    assert_snapshot!(inspect(r#"
+        # A callee big enough that compiling it at the stub hit exhausts memory
+        body = (0...400).map { |k| "u#{k} = #{k} + n" }.join("\n")
+        eval "def big_callee(n)\n#{body}\nu399\nend"
+        def kaller(run) = run ? big_callee(2) : nil
+        # Profile big_callee once, then compile kaller with a stub for it
+        kaller(true)
+        3.times { kaller(false) }
+        kaller(true)
+    "#), @"401");
+    assert!(!unsafe { crate::state::rb_zjit_compiling_p }, "an out-of-memory stub compile must stop compiling");
+}
+
+#[test]
+fn test_no_compiles_after_oom_when_exec_region_is_full() {
+    set_exec_mem_bytes(1024 * 1024);
+    set_inline_threshold(0);
+    set_call_threshold(2);
+    assert_snapshot!(inspect(NO_COMPILES_AFTER_OOM), @"[true, 0, [100]]");
+}
+
+#[test]
+fn test_no_compiles_after_oom_when_mem_size_is_reached() {
+    set_mem_bytes(2 * 1024 * 1024);
+    set_inline_threshold(0);
+    set_call_threshold(2);
+    assert_snapshot!(inspect(NO_COMPILES_AFTER_OOM), @"[true, 0, [100]]");
 }
 
 #[test]

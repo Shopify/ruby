@@ -51,20 +51,6 @@ pub fn increment_compile_time_ns(nanos: u64) {
     }
 }
 
-/// Stop compiling new ZJIT entries if the code region or max compile time is exhausted.
-pub fn update_zjit_compiling() {
-    if zjit_enabled_p() {
-        unsafe {
-            if rb_zjit_max_compile_time_ns == 0 || rb_zjit_max_compile_time_ns > rb_zjit_total_compile_time_ns {
-                let cb = ZJITState::get_code_block();
-                rb_zjit_compiling_p = !cb.has_dropped_bytes()
-            } else {
-                rb_zjit_compiling_p = false;
-            }
-        }
-    }
-}
-
 #[unsafe(no_mangle)]
 pub extern "C" fn rb_zjit_update_max_compile_time_ns(max_compile_time_ns: u64) {
     unsafe { rb_zjit_max_compile_time_ns = max_compile_time_ns; }
