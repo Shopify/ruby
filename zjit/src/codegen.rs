@@ -17,7 +17,7 @@ use crate::invariants::{
     track_root_box_assumption, track_no_newobj_hook_assumption
 };
 use crate::gc::append_gc_offsets;
-use crate::payload::{IseqCodePtrs, IseqStatus, IseqVersion, IseqVersionRef, JITFrame, get_or_create_iseq_payload};
+use crate::payload::{IseqCodePtrs, IseqStatus, IseqVersion, IseqVersionRef, JITFrame, get_iseq_payload_ptr, get_or_create_iseq_payload};
 use crate::profile::reset_profiles_remaining;
 use crate::perf;
 use crate::state::{can_start_compile, ZJITState};
@@ -4000,7 +4000,7 @@ c_callable! {
             unsafe { rb_set_cfp_sp(cfp, sp) };
         }
 
-        with_vm_lock(src_loc!(), || {
+        let stub_hit = || {
             // Re-create the Rc inside the VM lock because IseqCall's interior
             // mutability (Cell<IseqPtr>) requires exclusive access.
             let iseq_call = unsafe { Rc::from_raw(iseq_call_ptr as *const IseqCall) };
@@ -4135,6 +4135,30 @@ c_callable! {
             });
             cb.mark_all_executable();
             code_ptr.raw_ptr(cb)
+        };
+        with_vm_lock_no_gc_disable(src_loc!(), || {
+            // A callee that won't be compiled leaves stub_hit through the interpreter exit, which allocates
+            // no Ruby objects, so the GC can stay enabled. Disabling it would finish any lazy sweep here.
+            let payload = get_iseq_payload_ptr(unsafe { &*(iseq_call_ptr as *const IseqCall) }.iseq.get());
+            let cant_compile = !payload.is_null() && matches!(
+                unsafe { &*payload }.versions.last().map(|version| &unsafe { version.as_ref() }.status),
+                Some(IseqStatus::CantCompile(_)));
+            if cant_compile || ZJITState::get_code_block().has_dropped_bytes() {
+                incr_counter!(function_stub_hit_without_gc_disable);
+                #[cfg(debug_assertions)]
+                let gc_count = unsafe { rb_gc_count() };
+                let code_ptr = stub_hit();
+                #[cfg(debug_assertions)]
+                assert_eq!(gc_count, unsafe { rb_gc_count() }, "GC must not run in function_stub_hit with the GC enabled");
+                return code_ptr;
+            }
+            // A compile needs the GC disabled, see with_vm_lock()
+            let gc_disabled_pre_call = unsafe { rb_gc_disable() }.test();
+            let code_ptr = stub_hit();
+            if !gc_disabled_pre_call {
+                unsafe { rb_gc_enable(); }
+            }
+            code_ptr
         })
     }
 }
