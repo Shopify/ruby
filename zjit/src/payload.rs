@@ -36,6 +36,8 @@ pub struct IseqPayload {
     /// It's never replaced by another cref, and it's not used once the ISEQ is bound to a cref
     /// again (`rb_zjit_iseq_cref_rebound_p()`).
     pub cref: Option<NonNull<rb_cref_t>>,
+    /// Whether a Symbol block arg exited for refinements; next version leaves such sends dynamic.
+    pub exited_for_block_arg_refinements: bool,
     /// Number of recompile exits before invalidating the current version. See `exit_recompile`.
     pub num_exits_until_invalidate: NumExits,
     /// Cached result of [`crate::codegen::iseq_may_write_block_code`].
@@ -52,6 +54,7 @@ impl IseqPayload {
             was_invalidated_for_singleton_class_creation: false,
             self_is_heap_object: false,
             cref: None,
+            exited_for_block_arg_refinements: false,
             num_exits_until_invalidate: get_option!(num_exits_until_invalidate),
             may_write_block_code: None,
         }
