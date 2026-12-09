@@ -10533,7 +10533,7 @@ fn test_instance_eval_cref_does_not_retain_receiver() {
         make_receivers(RetainWMap)
     ");
     assert!(get_or_create_iseq_payload(get_proc_iseq("RetainBlock")).cref.is_none());
-    assert_snapshot!(inspect("4.times { GC.start }; RetainWMap.keys.size"), @"1");
+    assert_snapshot!(inspect("4.times { GC.start }; RetainWMap.keys.size"), @"0");
 }
 
 #[test]
