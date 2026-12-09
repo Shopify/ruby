@@ -7,6 +7,7 @@
 #include "internal/class.h"
 #include "internal/fixnum.h"
 #include "internal/numeric.h"
+#include "internal/proc.h"
 #include "internal/gc.h"
 #include "internal/vm.h"
 #include "internal/imemo.h"
@@ -44,6 +45,7 @@ enum zjit_struct_offsets {
     ISEQ_BODY_OFFSET_OUTER_VARIABLES = offsetof(struct rb_iseq_constant_body, outer_variables),
     RUBY_OFFSET_THREAD_RACTOR = offsetof(rb_thread_t, ractor),
     RUBY_OFFSET_SVAR_CREF_OR_ME = offsetof(struct vm_svar, cref_or_me),
+    RUBY_OFFSET_CREF_REFINEMENTS = offsetof(rb_cref_t, refinements),
 };
 
 // Struct offsets that cannot be constants in the checked-in bindgen output
@@ -476,6 +478,7 @@ rb_zjit_callable_method_entry_is_undefined(const rb_callable_method_entry_t *cme
 }
 
 VALUE rb_vm_get_untagged_block_handler(rb_control_frame_t *reg_cfp);
+rb_cref_t *rb_vm_get_cref(const VALUE *ep);
 bool rb_vm_once_done_value(VALUE once_storage, VALUE *result);
 
 bool
