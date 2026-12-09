@@ -4148,13 +4148,8 @@ c_callable! {
                 assert_eq!(gc_count, unsafe { rb_gc_count() }, "GC must not run in function_stub_hit with the GC enabled");
                 return code_ptr;
             }
-            // A compile needs the GC disabled, see with_vm_lock()
-            let gc_disabled_pre_call = unsafe { rb_gc_disable() }.test();
-            let code_ptr = stub_hit();
-            if !gc_disabled_pre_call {
-                unsafe { rb_gc_enable(); }
-            }
-            code_ptr
+            // A compile needs the GC disabled
+            with_gc_disabled(stub_hit)
         })
     }
 }

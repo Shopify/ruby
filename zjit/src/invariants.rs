@@ -2,7 +2,7 @@
 
 use std::{collections::{HashMap, HashSet}, mem};
 
-use crate::{backend::lir::{Assembler, asm_comment}, cruby::{ID, IseqPtr, RedefinitionFlag, VALUE, iseq_name, rb_callable_method_entry_t, rb_gc_location, ruby_basic_operators, src_loc, with_vm_lock}, hir::Invariant, options::debug, state::{ZJITState, zjit_enabled_p, trace_invalidation}, virtualmem::CodePtr};
+use crate::{backend::lir::{Assembler, asm_comment}, cruby::{ID, IseqPtr, RedefinitionFlag, VALUE, iseq_name, rb_callable_method_entry_t, rb_gc_location, ruby_basic_operators, src_loc, with_gc_disabled, with_vm_lock, with_vm_lock_no_gc_disable}, hir::Invariant, options::debug, state::{ZJITState, zjit_enabled_p, trace_invalidation}, virtualmem::CodePtr};
 use crate::payload::{IseqVersionRef, get_or_create_iseq_payload};
 use crate::codegen::invalidate_iseq_version;
 use crate::cruby::{rb_iseq_reset_jit_func, rb_jit_iseq_ep_escape_recorded_p, rb_jit_iseq_mark_ep_escape_recorded};
@@ -175,17 +175,19 @@ pub extern "C" fn rb_zjit_bop_redefined(klass: RedefinitionFlag, bop: ruby_basic
         return;
     }
 
-    with_vm_lock(src_loc!(), || {
+    with_vm_lock_no_gc_disable(src_loc!(), || {
         let invariants = ZJITState::get_invariants();
         if let Some(patch_points) = invariants.bop_patch_points.remove(&(klass, bop)) {
-            let cb = ZJITState::get_code_block();
-            let bop = Invariant::BOPRedefined { klass, bop };
-            debug!("BOP is redefined: {}", bop);
+            with_gc_disabled(|| {
+                let cb = ZJITState::get_code_block();
+                let bop = Invariant::BOPRedefined { klass, bop };
+                debug!("BOP is redefined: {}", bop);
 
-            // Invalidate all patch points for this BOP
-            compile_patch_points!(cb, patch_points, BOP, "BOP is redefined: {}", bop);
+                // Invalidate all patch points for this BOP
+                compile_patch_points!(cb, patch_points, BOP, "BOP is redefined: {}", bop);
 
-            cb.mark_all_executable();
+                cb.mark_all_executable();
+            });
         }
     });
 }
@@ -194,63 +196,65 @@ pub extern "C" fn rb_zjit_bop_redefined(klass: RedefinitionFlag, bop: ruby_basic
 /// equal to base pointer.
 #[unsafe(no_mangle)]
 pub extern "C" fn rb_zjit_invalidate_no_ep_escape(iseq: IseqPtr) {
-    with_vm_lock(src_loc!(), || {
+    with_vm_lock_no_gc_disable(src_loc!(), || {
         // Remember that this ISEQ may escape EP
         unsafe { rb_jit_iseq_mark_ep_escape_recorded(iseq) };
         let invariants = ZJITState::get_invariants();
 
         // If the ISEQ has been compiled assuming it doesn't escape EP, invalidate the JIT code.
         if let Some(patch_points) = invariants.no_ep_escape_iseq_patch_points.remove(&iseq) {
-            debug!("EP is escaped: {}", iseq_name(iseq));
+            with_gc_disabled(|| {
+                debug!("EP is escaped: {}", iseq_name(iseq));
 
-            // Collect the versions that contain these patch points before the macro
-            // consumes them. A NoEPEscape(iseq) patch point may live in another
-            // ISEQ's version when `iseq` was inlined into a caller.
-            let mut patched_versions: Vec<IseqVersionRef> = patch_points.iter().map(|patch_point| patch_point.version).collect();
+                // Collect the versions that contain these patch points before the macro
+                // consumes them. A NoEPEscape(iseq) patch point may live in another
+                // ISEQ's version when `iseq` was inlined into a caller.
+                let mut patched_versions: Vec<IseqVersionRef> = patch_points.iter().map(|patch_point| patch_point.version).collect();
 
-            // Invalidate the patch points for this ISEQ
-            let cb = ZJITState::get_code_block();
-            compile_patch_points!(cb, patch_points, EP, "EP is escaped: {}", iseq_name(iseq));
+                // Invalidate the patch points for this ISEQ
+                let cb = ZJITState::get_code_block();
+                compile_patch_points!(cb, patch_points, EP, "EP is escaped: {}", iseq_name(iseq));
 
-            // Also invalidate every version that contains one of the patched points,
-            // and this ISEQ's latest version, so that no new call runs the patched code.
-            // NoEPEscape PatchPoint side exits use without_locals() and don't save
-            // locals to the frame. If a PatchPoint fires on a later call (where EP
-            // hasn't escaped), the interpreter would read stale locals (e.g., nil
-            // instead of [] for keyword defaults).
-            //
-            // We can't rely on the invalidate_iseq_version() calls made by
-            // compile_patch_points! because it skips when at MAX_ISEQ_VERSIONS
-            // (to prevent unbounded recompilation). Instead, directly mark the
-            // versions as invalidated, reset jit_func, and re-stub incoming
-            // JIT-to-JIT calls so the interpreter takes over permanently.
-            let payload = get_or_create_iseq_payload(iseq);
-            patched_versions.extend(payload.versions.last());
-            for mut version in patched_versions {
-                use crate::payload::IseqStatus;
-                let owner_iseq = unsafe { version.as_ref() }.iseq;
-                if owner_iseq.is_null() {
-                    continue;
-                }
-                if unsafe { version.as_ref() }.status != IseqStatus::Invalidated {
-                    unsafe { version.as_mut() }.status = IseqStatus::Invalidated;
-                    unsafe { rb_iseq_reset_jit_func(owner_iseq) };
+                // Also invalidate every version that contains one of the patched points,
+                // and this ISEQ's latest version, so that no new call runs the patched code.
+                // NoEPEscape PatchPoint side exits use without_locals() and don't save
+                // locals to the frame. If a PatchPoint fires on a later call (where EP
+                // hasn't escaped), the interpreter would read stale locals (e.g., nil
+                // instead of [] for keyword defaults).
+                //
+                // We can't rely on the invalidate_iseq_version() calls made by
+                // compile_patch_points! because it skips when at MAX_ISEQ_VERSIONS
+                // (to prevent unbounded recompilation). Instead, directly mark the
+                // versions as invalidated, reset jit_func, and re-stub incoming
+                // JIT-to-JIT calls so the interpreter takes over permanently.
+                let payload = get_or_create_iseq_payload(iseq);
+                patched_versions.extend(payload.versions.last());
+                for mut version in patched_versions {
+                    use crate::payload::IseqStatus;
+                    let owner_iseq = unsafe { version.as_ref() }.iseq;
+                    if owner_iseq.is_null() {
+                        continue;
+                    }
+                    if unsafe { version.as_ref() }.status != IseqStatus::Invalidated {
+                        unsafe { version.as_mut() }.status = IseqStatus::Invalidated;
+                        unsafe { rb_iseq_reset_jit_func(owner_iseq) };
 
-                    // Re-stub incoming JIT-to-JIT calls. Resetting jit_func is not
-                    // enough: SendDirect callers jump straight into the invalidated
-                    // code, whose NoEPEscape patch points now side-exit with
-                    // without_locals() frame states. A frame entered through a
-                    // JIT-to-JIT call does not write locals to the stack, so resuming
-                    // the interpreter through such an exit would read garbage locals.
-                    for incoming in unsafe { version.as_ref() }.incoming.iter() {
-                        if let Err(err) = crate::codegen::gen_iseq_call(cb, incoming) {
-                            debug!("{err:?}: gen_iseq_call failed during EP escape invalidation: {}", iseq_name(owner_iseq));
+                        // Re-stub incoming JIT-to-JIT calls. Resetting jit_func is not
+                        // enough: SendDirect callers jump straight into the invalidated
+                        // code, whose NoEPEscape patch points now side-exit with
+                        // without_locals() frame states. A frame entered through a
+                        // JIT-to-JIT call does not write locals to the stack, so resuming
+                        // the interpreter through such an exit would read garbage locals.
+                        for incoming in unsafe { version.as_ref() }.incoming.iter() {
+                            if let Err(err) = crate::codegen::gen_iseq_call(cb, incoming) {
+                                debug!("{err:?}: gen_iseq_call failed during EP escape invalidation: {}", iseq_name(owner_iseq));
+                            }
                         }
                     }
                 }
-            }
 
-            cb.mark_all_executable();
+                cb.mark_all_executable();
+            });
         }
     });
 }
@@ -355,17 +359,19 @@ pub extern "C" fn rb_zjit_cme_invalidate(cme: *const rb_callable_method_entry_t)
         return;
     }
 
-    with_vm_lock(src_loc!(), || {
+    with_vm_lock_no_gc_disable(src_loc!(), || {
         let invariants = ZJITState::get_invariants();
         // Get the CMD's jumps and remove the entry from the map as it has been invalidated
         if let Some(patch_points) = invariants.cme_patch_points.remove(&cme) {
-            let cb = ZJITState::get_code_block();
-            debug!("CME is invalidated: {:?}", cme);
+            with_gc_disabled(|| {
+                let cb = ZJITState::get_code_block();
+                debug!("CME is invalidated: {:?}", cme);
 
-            // Invalidate all patch points for this CME
-            compile_patch_points!(cb, patch_points, CME, "CME is invalidated: {:?}", cme);
+                // Invalidate all patch points for this CME
+                compile_patch_points!(cb, patch_points, CME, "CME is invalidated: {:?}", cme);
 
-            cb.mark_all_executable();
+                cb.mark_all_executable();
+            });
         }
     });
 }
@@ -378,16 +384,18 @@ pub extern "C" fn rb_zjit_constant_state_changed(id: ID) {
         return;
     }
 
-    with_vm_lock(src_loc!(), || {
+    with_vm_lock_no_gc_disable(src_loc!(), || {
         let invariants = ZJITState::get_invariants();
         if let Some(patch_points) = invariants.constant_state_patch_points.remove(&id) {
-            let cb = ZJITState::get_code_block();
-            debug!("Constant state changed: {id:?}: {}", id.contents_lossy());
+            with_gc_disabled(|| {
+                let cb = ZJITState::get_code_block();
+                debug!("Constant state changed: {id:?}: {}", id.contents_lossy());
 
-            // Invalidate all patch points for this constant ID
-            compile_patch_points!(cb, patch_points, Const, "Constant state changed: {id:?}: {}", id.contents_lossy());
+                // Invalidate all patch points for this constant ID
+                compile_patch_points!(cb, patch_points, Const, "Constant state changed: {id:?}: {}", id.contents_lossy());
 
-            cb.mark_all_executable();
+                cb.mark_all_executable();
+            });
         }
     });
 }
@@ -565,7 +573,7 @@ pub extern "C" fn rb_zjit_invalidate_no_singleton_class(klass: VALUE) {
         return;
     }
 
-    with_vm_lock(src_loc!(), || {
+    with_vm_lock_no_gc_disable(src_loc!(), || {
         let invariants = ZJITState::get_invariants();
         match invariants.no_singleton_class_patch_points.get_mut(&klass) {
             Some(patch_points) => {
@@ -573,10 +581,12 @@ pub extern "C" fn rb_zjit_invalidate_no_singleton_class(klass: VALUE) {
                 // return true when they are compiled again
                 let patch_points = mem::take(patch_points);
                 if !patch_points.is_empty() {
-                    let cb = ZJITState::get_code_block();
-                    debug!("Singleton class created for {:?}", klass);
-                    compile_patch_points!(cb, patch_points, NoSingletonClass, "Singleton class created for {:?}", klass);
-                    cb.mark_all_executable();
+                    with_gc_disabled(|| {
+                        let cb = ZJITState::get_code_block();
+                        debug!("Singleton class created for {:?}", klass);
+                        compile_patch_points!(cb, patch_points, NoSingletonClass, "Singleton class created for {:?}", klass);
+                        cb.mark_all_executable();
+                    });
                 }
             }
             None => {

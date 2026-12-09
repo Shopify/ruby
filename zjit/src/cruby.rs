@@ -1119,6 +1119,17 @@ where
     with_vm_lock_impl(loc, false, func)
 }
 
+/// Run `func` with the GC disabled. A [with_vm_lock_no_gc_disable] caller uses this once it knows it
+/// will compile or patch code, which needs the GC disabled for the reasons given in `with_vm_lock_impl()`.
+pub fn with_gc_disabled<F: FnOnce() -> R, R>(func: F) -> R {
+    let gc_disabled_pre_call = unsafe { rb_gc_disable() }.test();
+    let ret = func();
+    if !gc_disabled_pre_call {
+        unsafe { rb_gc_enable(); }
+    }
+    ret
+}
+
 fn with_vm_lock_impl<F, R>(loc: SourceLocation, disable_gc: bool, func: F) -> R
 where
     F: FnOnce() -> R + UnwindSafe,
