@@ -14184,6 +14184,36 @@ fn test_no_ep_escape_invalidation_at_max_versions() {
 }
 
 #[test]
+fn test_unseen_class_does_not_side_exit_on_final_version() {
+    rb_zjit_prepare_options();
+    let old_call_threshold = unsafe { crate::options::rb_zjit_call_threshold };
+    let old_max_versions = get_option!(max_versions);
+    set_call_threshold(2);
+    set_max_versions(2);
+    let warm_up = inspect(r#"
+        X = 1
+        class FinalVersionA; def value = 1; end
+        class FinalVersionB; def value = 2; end
+        def final_version_send(o) = o.value + X
+
+        a = FinalVersionA.new
+        final_version_send(a); final_version_send(a)
+        Object.send(:remove_const, :X)
+        X = 1
+        20.times { final_version_send(a) }
+        :ok
+    "#);
+    let side_exit_count_before = crate::state::ZJITState::get_counters().side_exit_count;
+    let result = inspect("b = FinalVersionB.new; [final_version_send(b), final_version_send(b), final_version_send(b)]");
+    let side_exit_count = crate::state::ZJITState::get_counters().side_exit_count - side_exit_count_before;
+    set_max_versions(old_max_versions);
+    set_call_threshold(old_call_threshold);
+    assert_snapshot!(warm_up, @":ok");
+    assert_snapshot!(result, @"[3, 3, 3]");
+    assert_eq!(0, side_exit_count);
+}
+
+#[test]
 fn test_concurrent_ep_escape() {
     // Test to see if concurrent environment escapes
     // sharing one piece of JIT code produce one consistent result.

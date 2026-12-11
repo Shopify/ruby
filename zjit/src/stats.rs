@@ -175,6 +175,8 @@ make_counters! {
         invalidation_count,
         method_invalidation_count,
         constant_invalidation_count,
+        // ISEQ versions invalidated by exit_recompile (not counted in invalidation_count)
+        recompile_invalidation_count,
         // Patch points for folded constant paths that survived a change to one of their constants
         constant_invalidation_kept,
 
@@ -276,6 +278,7 @@ make_counters! {
         send_fallback_operand_too_large,
         send_fallback_send_operands_not_fixnum,
         send_fallback_send_polymorphic_fallback,
+        send_fallback_send_final_version_fallback,
         send_fallback_send_method_entry_miss,
         send_fallback_send_name_miss,
         send_fallback_send_direct_keyword_mismatch,
@@ -696,6 +699,7 @@ pub fn send_fallback_counter(reason: crate::hir::SendFallbackReason) -> Counter 
         OperandTooLarge                           => send_fallback_operand_too_large,
         SendOperandsNotFixnum                     => send_fallback_send_operands_not_fixnum,
         SendPolymorphicFallback                   => send_fallback_send_polymorphic_fallback,
+        SendFinalVersionFallback                  => send_fallback_send_final_version_fallback,
         SendMethodEntryMiss                       => send_fallback_send_method_entry_miss,
         SendNameMiss                              => send_fallback_send_name_miss,
         SendDirectKeywordMismatch                 => send_fallback_send_direct_keyword_mismatch,

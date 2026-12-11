@@ -2488,26 +2488,127 @@ mod hir_opt_tests {
         bb9():
           PatchPoint NoSingletonClass(A@0x1008)
           PatchPoint MethodRedefined(A@0x1008, foo@0x1010, cme:0x1018)
-          v180:Fixnum[1] = Const Value(1)
-          Jump bb7(v180)
+          v222:Fixnum[1] = Const Value(1)
+          Jump bb7(v222)
         bb10():
           CondBranchHasType v15, ObjectSubclass[class_exact:B], bb11(), bb8()
         bb11():
           PatchPoint NoSingletonClass(B@0x1040)
           PatchPoint MethodRedefined(B@0x1040, foo@0x1010, cme:0x1048)
-          v184:Fixnum[2] = Const Value(2)
-          Jump bb7(v184)
+          v226:Fixnum[2] = Const Value(2)
+          Jump bb7(v226)
         bb8():
           v32:BasicObject = Send v15, :foo # SendFallbackReason: Send: polymorphic fallback
           Jump bb7(v32)
         bb7(v21:BasicObject):
           PatchPoint NoEPEscape(open_uri)
-          PatchPoint MethodRedefined(NilClass@0x1070, ==@0x1078, cme:0x1080)
           v40:NilClass = Const Value(nil)
-          v187:NilClass = GuardType v16, NilClass recompile
-          v141:StaticSymbol[:ok] = Const Value(VALUE(0x10a8))
+          CondBranchHasType v16, NilClass, bb14(), bb13()
+        bb14():
+          PatchPoint MethodRedefined(NilClass@0x1070, ==@0x1078, cme:0x1080)
+          v265:TrueClass = Const Value(true)
+          Jump bb12(v265)
+        bb13():
+          v49:BasicObject = Send v16, :==, v40 # SendFallbackReason: Send: final version fallback
+          Jump bb12(v49)
+        bb12(v43:BasicObject):
+          CondBranchTest v43, bb6(), bb15()
+        bb15():
+          v57:StringExact[VALUE(0x10a8)] = Const Value(VALUE(0x10a8))
+          v58:StringExact = StringCopy v57
+          CondBranchHasType v16, StringExact, bb18(), bb17()
+        bb18():
+          v64:StringExact = RefineType v16, StringExact
+          PatchPoint NoSingletonClass(String@0x10b0)
+          PatchPoint MethodRedefined(String@0x10b0, ==@0x1078, cme:0x10b8)
+          v236:BoolExact = StringEqual v64, v58
+          Jump bb16(v236)
+        bb17():
+          v67:BasicObject = Send v16, :==, v58 # SendFallbackReason: Send: final version fallback
+          Jump bb16(v67)
+        bb16(v61:BasicObject):
+          CondBranchTest v61, bb6(), bb19()
+        bb19():
+          v75:StringExact[VALUE(0x10e0)] = Const Value(VALUE(0x10e0))
+          v76:StringExact = StringCopy v75
+          CondBranchHasType v16, StringExact, bb22(), bb21()
+        bb22():
+          v82:StringExact = RefineType v16, StringExact
+          PatchPoint NoSingletonClass(String@0x10b0)
+          PatchPoint MethodRedefined(String@0x10b0, ==@0x1078, cme:0x10b8)
+          v241:BoolExact = StringEqual v82, v76
+          Jump bb20(v241)
+        bb21():
+          v85:BasicObject = Send v16, :==, v76 # SendFallbackReason: Send: final version fallback
+          Jump bb20(v85)
+        bb20(v79:BasicObject):
+          CondBranchTest v79, bb6(), bb23()
+        bb23():
+          PatchPoint StableConstantNames(0x10e8, ArgumentError)
+          PatchPoint NoEPEscape(open_uri)
+          PatchPoint NoSingletonClass(String@0x10b0)
+          v94:NilClass = Const Value(nil)
+          v97:ClassSubclass[ArgumentError@0x10f0] = Const Value(VALUE(0x10f0))
+          v101:StringExact[VALUE(0x10f8)] = Const Value(VALUE(0x10f8))
+          v106:String = GuardType v16, String recompile
+          v117:StringExact[VALUE(0x1100)] = Const Value(VALUE(0x1100))
+          CondBranchHasType v14, ObjectSubclass[class_exact:FakeURI], bb29(), bb28()
+        bb29():
+          PatchPoint NoSingletonClass(FakeURI@0x1108)
+          PatchPoint MethodRedefined(FakeURI@0x1108, class@0x1110, cme:0x1118)
+          v245:ClassSubclass[FakeURI@0x1108] = Const Value(VALUE(0x1108))
+          Jump bb27(v245)
+        bb28():
+          v126:BasicObject = Send v14, :class # SendFallbackReason: Send: final version fallback
+          Jump bb27(v126)
+        bb27(v120:BasicObject):
+          PatchPoint NoEPEscape(open_uri)
+          PatchPoint MethodRedefined(#<Class:FakeURI>@0x1140, to_s@0x1148, cme:0x1150)
+          v132:ClassSubclass[class_exact:#<Class:FakeURI>] = GuardType v120, ClassSubclass[class_exact:#<Class:FakeURI>]
+          v249:BasicObject = CCallWithFrame v132, :Module#to_s@0x1178
+          PatchPoint NoEPEscape(open_uri)
+          CondBranchHasType v249, String, bb30(), bb31()
+        bb30():
+          v138:String = RefineType v249, String
+          Jump bb32(v138)
+        bb31():
+          v140:StringExact = AnyToString v132
+          Jump bb32(v140)
+        bb32(v142:String):
+          v144:StringExact[VALUE(0x1180)] = Const Value(VALUE(0x1180))
+          v146:StringExact = StringConcat v101, v106, v117, v142, v144
+          PatchPoint NoEPEscape(open_uri)
+          PatchPoint MethodRedefined(ArgumentError@0x10f0, new@0x1188, cme:0x1190)
+          v153:HeapBasicObject = ObjectAlloc v97
+          PatchPoint NoEPEscape(open_uri)
+          CondBranchHasType v153, ObjectSubclass[class_exact:ArgumentError], bb36(), bb35()
+        bb36():
+          v160:ObjectSubclass[class_exact:ArgumentError] = RefineType v153, ObjectSubclass[class_exact:ArgumentError]
+          PatchPoint NoSingletonClass(ArgumentError@0x10f0)
+          PatchPoint MethodRedefined(ArgumentError@0x10f0, initialize@0x11b8, cme:0x11c0)
+          v256:BasicObject = CCallVariadic v160, :Exception#initialize@0x11e8, v146
+          Jump bb34(v256)
+        bb35():
+          v163:BasicObject = Send v153, :initialize, v146 # SendFallbackReason: Send: final version fallback
+          Jump bb34(v163)
+        bb34(v157:BasicObject):
+          PatchPoint NoEPEscape(open_uri)
+          CondBranchHasType v13, ObjectSubclass[class_exact:#<Class:#<Object>>], bb39(), bb38()
+        bb39():
+          v209:ObjectSubclass[class_exact:#<Class:#<Object>>] = RefineType v13, ObjectSubclass[class_exact:#<Class:#<Object>>]
+          PatchPoint MethodRedefined(#<Class:#<Object>>@0x11f0, raise@0x11f8, cme:0x1200)
+          v263:BasicObject = CCallVariadic v209, :Kernel#raise@0x1228, v153
+          Jump bb37(v263)
+        bb38():
+          v212:BasicObject = Send v13, :raise, v153 # SendFallbackReason: Send: final version fallback
+          Jump bb37(v212)
+        bb37(v206:BasicObject):
+          PatchPoint NoEPEscape(open_uri)
+          Jump bb6()
+        bb6():
+          v176:StaticSymbol[:ok] = Const Value(VALUE(0x1230))
           CheckInterrupts
-          Return v141
+          Return v176
         ");
     }
 
@@ -6325,6 +6426,49 @@ mod hir_opt_tests {
         bb4(v16:BasicObject):
           CheckInterrupts
           Return v16
+        ");
+    }
+
+    #[test]
+    fn test_split_monomorphic_send_on_final_version() {
+        set_max_versions(2);
+        set_inline_threshold(0);
+        eval("
+            X = 10
+            class C; def foo(x) = x; end
+            def test(o) = o.foo(X)
+            test(C.new); test(C.new)
+            Object.send(:remove_const, :X)
+            X = 11
+        ");
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:4:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :o@0x1000
+          Jump bb3(v1, v3)
+        bb2():
+          EntryPoint JIT(0)
+          v6:BasicObject = LoadArg :self@0
+          v7:BasicObject = LoadArg :o@1
+          Jump bb3(v6, v7)
+        bb3(v9:BasicObject, v10:BasicObject):
+          v15:BasicObject = GetConstantPath 0x1008
+          PatchPoint NoEPEscape(test)
+          CondBranchHasType v10, ObjectSubclass[class_exact:C], bb6(), bb5()
+        bb6():
+          PatchPoint NoSingletonClass(C@0x1018)
+          PatchPoint MethodRedefined(C@0x1018, foo@0x1020, cme:0x1028)
+          Jump bb4(v15)
+        bb5():
+          v25:BasicObject = Send v10, :foo, v15 # SendFallbackReason: Send: final version fallback
+          Jump bb4(v25)
+        bb4(v19:BasicObject):
+          PatchPoint NoEPEscape(test)
+          CheckInterrupts
+          Return v19
         ");
     }
 
@@ -21900,9 +22044,17 @@ mod hir_opt_tests {
           v21:ArrayExact = ToArray v12
           PatchPoint NoEPEscape(test)
           IncrCounter zjit_insn_count
+          CondBranchHasType v11, ObjectSubclass[class_exact:#<Class:#<Object>>], bb6(), bb5()
+        bb6():
+          v29:ObjectSubclass[class_exact:#<Class:#<Object>>] = RefineType v11, ObjectSubclass[class_exact:#<Class:#<Object>>]
           IncrCounter caller_splat_profile_skewed_polymorphic
           IncrCounter complex_arg_pass_caller_splat
-          v26:BasicObject = Send v11, :foo, v21 # SendFallbackReason: Complex argument passing
+          v30:BasicObject = Send v29, :foo, v21 # SendFallbackReason: Complex argument passing
+          Jump bb4(v30)
+        bb5():
+          v32:BasicObject = Send v11, :foo, v21 # SendFallbackReason: Send: final version fallback
+          Jump bb4(v32)
+        bb4(v26:BasicObject):
           PatchPoint NoEPEscape(test)
           IncrCounter zjit_insn_count
           CheckInterrupts
@@ -29807,7 +29959,7 @@ mod hir_opt_tests {
           v8:BasicObject = LoadArg :x@1
           Jump bb3(v7, v8)
         bb3(v11:HeapBasicObject, v12:BasicObject):
-          v74:NilClass = Const Value(nil)
+          v81:NilClass = Const Value(nil)
           v17:Fixnum[1] = Const Value(1)
           v20:CShape = LoadField v11, :shape_id@0x1001
           v21:CShape[0x1002] = Const CShape(0x1002)
@@ -29830,24 +29982,32 @@ mod hir_opt_tests {
           Jump bb4()
         bb4():
           PatchPoint NoEPEscape(f)
-          PatchPoint MethodRedefined(Integer@0x1008, +@0x1010, cme:0x1018)
           v43:Fixnum[1] = Const Value(1)
-          v72:Fixnum = GuardType v12, Fixnum recompile
-          v73:Fixnum = FixnumAdd v72, v43
-          v53:CShape = LoadField v11, :shape_id@0x1001
-          v54:CShape[0x1002] = Const CShape(0x1002)
-          v55:CBool = IsBitEqual v53, v54
-          CondBranch v55, bb10(), bb11()
-        bb10():
-          StoreField v11, :@a@0x1003, v73
-          Jump bb9()
+          CondBranchHasType v12, Fixnum, bb11(), bb10()
         bb11():
-          SetIvar v11, :@a, v73
-          Jump bb9()
-        bb9():
+          v49:Fixnum = RefineType v12, Fixnum
+          PatchPoint MethodRedefined(Integer@0x1008, +@0x1010, cme:0x1018)
+          v80:Fixnum = FixnumAdd v49, v43
+          Jump bb9(v80)
+        bb10():
+          v52:BasicObject = Send v12, :+, v43 # SendFallbackReason: Send: final version fallback
+          Jump bb9(v52)
+        bb9(v46:BasicObject):
+          v60:CShape = LoadField v11, :shape_id@0x1001
+          v61:CShape[0x1002] = Const CShape(0x1002)
+          v62:CBool = IsBitEqual v60, v61
+          CondBranch v62, bb13(), bb14()
+        bb13():
+          StoreField v11, :@a@0x1003, v46
+          WriteBarrier v11, v46
+          Jump bb12()
+        bb14():
+          SetIvar v11, :@a, v46
+          Jump bb12()
+        bb12():
           PatchPoint NoEPEscape(f)
           CheckInterrupts
-          Return v73
+          Return v46
 
         fn f@<compiled>:4:
         bb1():
@@ -29862,7 +30022,7 @@ mod hir_opt_tests {
           v8:BasicObject = LoadArg :x@1
           Jump bb3(v7, v8)
         bb3(v11:HeapBasicObject, v12:BasicObject):
-          v94:NilClass = Const Value(nil)
+          v90:NilClass = Const Value(nil)
           v17:Fixnum[1] = Const Value(1)
           v20:CShape = LoadField v11, :shape_id@0x1001
           v21:CShape[0x1002] = Const CShape(0x1002)
@@ -29900,11 +30060,9 @@ mod hir_opt_tests {
           v89:Float = FloatAdd v54, v43
           Jump bb9(v89)
         bb10():
-          PatchPoint MethodRedefined(Integer@0x1008, +@0x1010, cme:0x1018)
-          v92:Fixnum = GuardType v12, Fixnum recompile
-          v93:Fixnum = FixnumAdd v92, v43
-          Jump bb9(v93)
-        bb9(v46:Float|Fixnum):
+          v57:BasicObject = Send v12, :+, v43 # SendFallbackReason: Send: polymorphic fallback
+          Jump bb9(v57)
+        bb9(v46:BasicObject):
           v65:CShape = LoadField v11, :shape_id@0x1001
           v66:CShape[0x1002] = Const CShape(0x1002)
           v67:CBool = IsBitEqual v65, v66

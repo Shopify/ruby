@@ -786,6 +786,8 @@ pub enum SendFallbackReason {
     SendNotOptimizedMethodTypeOptimized(OptimizedMethodType),
     SendOperandsNotFixnum,
     SendPolymorphicFallback,
+    /// A monomorphic send on the final version that missed its profiled class
+    SendFinalVersionFallback,
     /// The fallback of a send whose profiled receiver classes all call one method, when the
     /// receiver's class doesn't have that method cached
     SendMethodEntryMiss,
@@ -865,6 +867,7 @@ impl Display for SendFallbackReason {
             SendNotOptimizedNeedPermission => write!(f, "Send: method private or protected and no FCALL"),
             SendOperandsNotFixnum => write!(f, "Send: operands are not fixnums"),
             SendPolymorphicFallback => write!(f, "Send: polymorphic fallback"),
+            SendFinalVersionFallback => write!(f, "Send: final version fallback"),
             SendMethodEntryMiss => write!(f, "Send: receiver class doesn't call the profiled method"),
             SendNameMiss => write!(f, "Send: send name is not a profiled method name"),
             SendDirectKeywordMismatch => write!(f, "SendDirect: keyword mismatch"),
@@ -4091,7 +4094,7 @@ impl Function {
             => {
                 // Ignore the case where the instruction is intentionally a fallback for a
                 // polymorphic send. We already know that case is a lost cause.
-                if !matches!(*reason, SendFallbackReason::SendPolymorphicFallback | SendFallbackReason::SendMethodEntryMiss | SendFallbackReason::SendNameMiss) {
+                if !matches!(*reason, SendFallbackReason::SendPolymorphicFallback | SendFallbackReason::SendFinalVersionFallback | SendFallbackReason::SendMethodEntryMiss | SendFallbackReason::SendNameMiss) {
                     *reason = dynamic_send_reason;
                 }
             }
@@ -5349,6 +5352,16 @@ impl Function {
         None
     }
 
+    /// Like polymorphic_summary(), but without side exits a monomorphic send is split too, so that
+    /// a class the profile never saw becomes a dynamic send instead of a side exit that never recompiles.
+    fn send_receiver_summary(&self, profiles: &ProfileOracle, recv: InsnId, state: InsnId) -> Option<TypeDistributionSummary> {
+        let summary = self.polymorphic_summary(profiles, recv, state);
+        if summary.is_some() || !self.policy.no_side_exits {
+            return summary;
+        }
+        Some(self.profile_summary(profiles, recv, state)).filter(TypeDistributionSummary::is_monomorphic)
+    }
+
     /// Interpolate an Integer or a Module like vm_objtostring(): when its #to_s is the original
     /// Integer#to_s or Module#to_s (check_cfunc(), so a refined or redefined #to_s takes the send
     /// path), use rb_fix_to_s(), which returns a shared frozen string for 0..9, or the module's
@@ -5798,6 +5811,12 @@ impl Function {
                         }
                         let (klass, profiled_type) = match self.resolve_receiver_type(recv, self.type_of(recv), state) {
                             ReceiverTypeResolution::StaticallyKnown { class } => (class, None),
+                            // On the final version, the switch already tested these classes, so a guard would always exit
+                            ReceiverTypeResolution::Monomorphic { .. }
+                            | ReceiverTypeResolution::SkewedPolymorphic { .. } if matches!(reason, SendPolymorphicFallback | SendFinalVersionFallback) && self.policy.no_side_exits => {
+                                self.push_insn_id(block, insn_id);
+                                continue;
+                            }
                             ReceiverTypeResolution::Monomorphic { profiled_type }
                             | ReceiverTypeResolution::SkewedPolymorphic { profiled_type } => (profiled_type.class(), Some(profiled_type)),
                             resolution @ (ReceiverTypeResolution::SkewedMegamorphic { .. }
@@ -12400,7 +12419,7 @@ fn add_iseq_to_hir(
                     let lengths = fun.caller_splat_lengths(call_info, recv, exit_id, &profiles);
                     let caller_splat_length = if lengths.len() == 1 { Some(lengths[0]) } else { None };
 
-                    if let Some(summary) = fun.polymorphic_summary(&profiles, recv, exit_id) {
+                    if let Some(summary) = fun.send_receiver_summary(&profiles, recv, exit_id) {
                         let join_block = fun.new_block(insn_idx);
                         let join_param = fun.push_insn(join_block, Insn::Param);
                         let fallback_block = fun.new_block(insn_idx);
@@ -12449,7 +12468,7 @@ fn add_iseq_to_hir(
                             }
                         }
                         // In the fallthrough case, do a generic interpreter send and then join.
-                        let reason = SendPolymorphicFallback;
+                        let reason = if summary.is_monomorphic() { SendFinalVersionFallback } else { SendPolymorphicFallback };
                         let send = fun.push_insn(block, Insn::Send { recv, cd, block: None, args, caller_splat_length, state: exit_id, reason });
                         fun.push_insn(block, Insn::Jump(BranchEdge { target: join_block, args: vec![send] }));
                         state.stack_push(join_param);
@@ -12502,7 +12521,7 @@ fn add_iseq_to_hir(
                     let caller_splat_length = if lengths.len() == 1 { Some(lengths[0]) } else { None };
                     // Spill once for all arms in the polymorphic dispatch tree
                     let send_state = spill_locals_for_block(fun, &mut profiles, block, blockiseq, &exit_state, exit_id, ep_escaped);
-                    if let Some(summary) = fun.polymorphic_summary(&profiles, recv, exit_id) {
+                    if let Some(summary) = fun.send_receiver_summary(&profiles, recv, exit_id) {
                         let join_block = fun.new_block(insn_idx);
                         let join_param = fun.push_insn(join_block, Insn::Param);
                         for (expected, buckets) in polymorphic_arms(&summary) {
@@ -12536,7 +12555,7 @@ fn add_iseq_to_hir(
                             fun.push_insn(iftrue_block, Insn::Jump(BranchEdge { target: join_block, args: vec![send] }));
                         }
                         // In the fallthrough case, do a generic interpreter send and then join.
-                        let reason = SendPolymorphicFallback;
+                        let reason = if summary.is_monomorphic() { SendFinalVersionFallback } else { SendPolymorphicFallback };
                         let send = fun.push_insn(block, Insn::Send { recv, cd, block: block_handler, args, caller_splat_length, state: send_state, reason });
                         fun.push_insn(block, Insn::Jump(BranchEdge { target: join_block, args: vec![send] }));
                         state.stack_push(join_param);

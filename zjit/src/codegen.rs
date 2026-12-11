@@ -4431,6 +4431,7 @@ c_callable! {
             let payload = get_or_create_iseq_payload(compiled_iseq);
             if let Some(version) = payload.versions.last_mut() {
                 let cb = ZJITState::get_code_block();
+                incr_counter!(recompile_invalidation_count);
                 invalidate_iseq_version(cb, compiled_iseq, version);
                 cb.mark_all_executable();
             }
