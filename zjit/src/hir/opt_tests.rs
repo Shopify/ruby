@@ -31242,4 +31242,73 @@ mod hir_opt_tests {
           Throw TAG_RETURN, v92
         ");
     }
+
+    #[test]
+    fn test_inline_large_method_that_yields_to_throwing_block() {
+        set_inline_threshold(30);
+        eval(r"
+            def callee(h, k)
+              if h.key?(k)
+                yield h[k]
+              else
+                x = h.size + 1; x = x + 1; x = x + 1; x = x + 1; x = x + 1; x = x + 1; x = x + 1
+                yield x
+              end
+            end
+            def test(h, k)
+              callee(h, k) { |v| return v * 2 }
+              nil
+            end
+            test({a: 1}, :a)
+            test({a: 1}, :a)
+        ");
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:11:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :h@0x1000
+          v4:BasicObject = LoadField v2, :k@0x1001
+          Jump bb3(v1, v3, v4)
+        bb2():
+          EntryPoint JIT(0)
+          v7:BasicObject = LoadArg :self@0
+          v8:BasicObject = LoadArg :h@1
+          v9:BasicObject = LoadArg :k@2
+          Jump bb3(v7, v8, v9)
+        bb3(v11:BasicObject, v12:BasicObject, v13:BasicObject):
+          PatchPoint MethodRedefined(#<Class:#<Object>>@0x1008, callee@0x1010, cme:0x1018)
+          v33:ObjectSubclass[class_exact:#<Class:#<Object>>] = GuardType v11, ObjectSubclass[class_exact:#<Class:#<Object>>] recompile
+          v143:NilClass = Const Value(nil)
+          PushInlineFrame :callee, v33 (0x1040), num_args=2, block=0x1060
+          PatchPoint NoSingletonClass(Hash@0x1080)
+          PatchPoint MethodRedefined(Hash@0x1080, key?@0x1088, cme:0x1090)
+          v195:HashExact = GuardType v12, HashExact recompile
+          v196:BasicObject = CCallWithFrame v195, :Hash#key?@0x10b8, v13
+          PatchPoint NoEPEscape(callee)
+          v49:CBool = Test v196
+          CondBranch v49, bb7(), bb6()
+        bb7():
+          PatchPoint NoSingletonClass(Hash@0x1080)
+          PatchPoint MethodRedefined(Hash@0x1080, []@0x10b9, cme:0x10c0)
+          v201:BasicObject = HashAref v195, v13
+          PatchPoint NoEPEscape(callee)
+          v62:CPtr = GetEP 0
+          v63:CInt64 = LoadField v62, :VM_ENV_DATA_INDEX_SPECVAL@0x10e8
+          v64:CInt64[-4] = Const CInt64(-4)
+          v65:CInt64 = IntAnd v63, v64
+          v187:BasicObject = LoadField v65, :captured_self@0x10e9
+          PushInlineFrame <block>, v187 (0x1060), captured=v65, num_args=1
+          v179:Fixnum[2] = Const Value(2)
+          PatchPoint MethodRedefined(Integer@0x10f0, *@0x10f8, cme:0x1100)
+          v204:Fixnum = GuardType v201, Fixnum recompile
+          v205:Fixnum = FixnumMult v204, v179
+          PopInlineFrame
+          PopInlineFrame
+          Return v205
+        bb6():
+          SideExit NoProfileSend recompile
+        ");
+    }
 }
