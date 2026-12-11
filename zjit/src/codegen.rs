@@ -305,7 +305,8 @@ pub extern "C" fn rb_zjit_resume_entry(ec: EcPtr, iseq: IseqPtr, payload: *const
     // Otherwise, count the resume and maybe compile the entry. Other Ractors may be doing the same
     // for this entry, or creating others in resume_entries, so do it all while holding the VM lock.
     // The entry may have been compiled by another Ractor since the check above.
-    with_vm_lock(src_loc!(), || {
+    // Skip disabling GC until the entry is compiled. Disabling GC would finish any lazy sweep here.
+    with_vm_lock_no_gc_disable(src_loc!(), || {
         let payload = get_or_create_iseq_payload(iseq);
         let profiled = !payload.versions.is_empty();
         let entry_idx = find_entry(payload).unwrap_or_else(|| {
@@ -344,9 +345,14 @@ pub extern "C" fn rb_zjit_resume_entry(ec: EcPtr, iseq: IseqPtr, payload: *const
         }
 
         entry.count = 0;
+        // A compile needs the GC disabled. See: with_vm_lock()
+        let gc_disabled = unsafe { rb_gc_disable() }.test();
         let cb = ZJITState::get_code_block();
         let code_ptr = with_compile_time_stat(compile_time_ns, || gen_resume_entry(cb, iseq, entry_idx));
         cb.mark_all_executable();
+        if !gc_disabled {
+            unsafe { rb_gc_enable(); }
+        }
         code_ptr.map_or_else(|_| {
             incr_counter!(exit_exception_handler);
             std::ptr::null()

@@ -3664,7 +3664,7 @@ fn test_constant_state_changed_disables_gc_only_to_patch() {
         pending = lazy_sweep_pending?
         Object.send(:remove_const, :HookTestPatched)
         [nothing_to_patch, [pending, GC.latest_gc_info(:state)]]
-    "#), @"[[true, :none], [true, :none]]");
+    "#), @"[[true, :sweeping], [true, :none]]");
 }
 
 #[test]
