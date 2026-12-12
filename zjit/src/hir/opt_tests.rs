@@ -20338,6 +20338,80 @@ mod hir_opt_tests {
     }
 
     #[test]
+    fn dont_speculate_polymorphic_fallback_send_on_final_version() {
+        set_max_versions(2);
+        eval("
+            def inc(v) = v + 1
+            def test(h, x) = [h.key?(:a), inc(x)]
+            test({a: 1}, 1); test({a: 1}, 1)
+        ");
+        eval("i = 0; while i < 50; test({a: 1}, 1.0); i += 1; end");
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:3:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :h@0x1000
+          v4:BasicObject = LoadField v2, :x@0x1001
+          Jump bb3(v1, v3, v4)
+        bb2():
+          EntryPoint JIT(0)
+          v7:BasicObject = LoadArg :self@0
+          v8:BasicObject = LoadArg :h@1
+          v9:BasicObject = LoadArg :x@2
+          Jump bb3(v7, v8, v9)
+        bb3(v11:BasicObject, v12:BasicObject, v13:BasicObject):
+          v18:StaticSymbol[:a] = Const Value(VALUE(0x1008))
+          CondBranchHasType v12, HashExact, bb6(), bb5()
+        bb6():
+          v38:HashExact = RefineType v12, HashExact
+          PatchPoint NoSingletonClass(Hash@0x1010)
+          PatchPoint MethodRedefined(Hash@0x1010, key?@0x1018, cme:0x1020)
+          v43:BasicObject = CCallWithFrame v38, :Hash#key?@0x1048, v18
+          Jump bb4(v43)
+        bb5():
+          v45:BasicObject = Send v12, :key?, v18 # SendFallbackReason: Send: polymorphic fallback
+          Jump bb4(v45)
+        bb4(v36:BasicObject):
+          PatchPoint NoEPEscape(test)
+          CondBranchHasType v11, ObjectSubclass[class_exact:#<Class:#<Object>>], bb10(), bb9()
+        bb10():
+          v49:ObjectSubclass[class_exact:#<Class:#<Object>>] = RefineType v11, ObjectSubclass[class_exact:#<Class:#<Object>>]
+          PatchPoint MethodRedefined(#<Class:#<Object>>@0x1050, inc@0x1058, cme:0x1060)
+          PushInlineFrame :inc, v49 (0x1088), num_args=1
+          v63:Fixnum[1] = Const Value(1)
+          CondBranchHasType v13, Flonum, bb15(), bb16()
+        bb15():
+          v76:Flonum = RefineType v13, Flonum
+          PatchPoint MethodRedefined(Float@0x10a8, +@0x10b0, cme:0x10b8)
+          v80:Float = FloatAdd v76, v63
+          Jump bb13(v80)
+        bb16():
+          CondBranchHasType v13, Fixnum, bb17(), bb14()
+        bb17():
+          v83:Fixnum = RefineType v13, Fixnum
+          PatchPoint MethodRedefined(Integer@0x10e0, +@0x10b0, cme:0x10e8)
+          v87:Fixnum = FixnumAdd v83, v63
+          Jump bb13(v87)
+        bb14():
+          v89:BasicObject = Send v13, :+, v63 # SendFallbackReason: Send: polymorphic fallback
+          Jump bb13(v89)
+        bb13(v74:BasicObject):
+          PopInlineFrame
+          Jump bb8(v74)
+        bb9():
+          v54:BasicObject = Send v11, :inc, v13 # SendFallbackReason: Send: polymorphic fallback
+          Jump bb8(v54)
+        bb8(v47:BasicObject):
+          PatchPoint NoEPEscape(test)
+          v30:ArrayExact = NewArray v36, v47
+          CheckInterrupts
+          Return v30
+        ");
+    }
+
+    #[test]
     fn dont_specialize_call_to_iseq_with_caller_splat_on_final_version() {
         enable_zjit_stats();
         set_max_versions(2);
