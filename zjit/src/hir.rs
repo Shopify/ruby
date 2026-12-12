@@ -1518,8 +1518,8 @@ impl Insn {
                 Invariant::MethodRedefined { klass, cme, .. } => { f(*klass); ptr(f, *cme) }
                 Invariant::NoEPEscape(iseq) => ptr(f, *iseq),
                 Invariant::NoSingletonClass { klass } => f(*klass),
+                Invariant::StableConstantNames { cref, .. } => { if let Some(cref) = cref { ptr(f, cref.as_ptr()) } }
                 Invariant::BOPRedefined { .. }
-                | Invariant::StableConstantNames { .. }
                 | Invariant::NoTracePoint
                 | Invariant::NoNewObjHook
                 | Invariant::SingleRactorMode
