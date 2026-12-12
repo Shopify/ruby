@@ -396,6 +396,12 @@ impl ProfiledType {
         self.class
     }
 
+    /// The object this profile entry refers to, for GC purposes. Unlike [Self::class], valid for
+    /// any entry; [IseqProfile::each_object] marks the same field.
+    pub fn gc_ref(&self) -> VALUE {
+        self.class
+    }
+
     pub fn shape(&self) -> ShapeId {
         self.shape
     }

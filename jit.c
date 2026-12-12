@@ -592,6 +592,12 @@ rb_jit_multi_ractor_p(void)
 }
 
 bool
+rb_jit_main_ractor_p(void)
+{
+    return rb_ractor_main_p();
+}
+
+bool
 rb_jit_constcache_shareable(const struct iseq_inline_constant_cache_entry *ice)
 {
     return (ice->flags & IMEMO_CONST_CACHE_SHAREABLE) != 0;

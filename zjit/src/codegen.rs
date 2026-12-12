@@ -378,6 +378,8 @@ fn gen_iseq(cb: &mut CodeBlock, iseq: IseqPtr, function: Option<&Function>) -> R
     } else {
         gen_iseq_body(cb, iseq, version, function)
     };
+    // The compile may run the GC, which reads the payload. Don't hold it across the compile.
+    let payload = get_or_create_iseq_payload(iseq);
     match &code_ptrs {
         Ok(code_ptrs) => {
             unsafe { version.as_mut() }.status = IseqStatus::Compiled(code_ptrs.clone());
@@ -429,6 +431,8 @@ fn gen_iseq_body(cb: &mut CodeBlock, iseq: IseqPtr, mut version: IseqVersionRef,
         Some(function) => function,
         None => &crate::stats::with_time_stat(Counter::compile_hir_time_ns, || compile_iseq(iseq))?,
     };
+    #[cfg(debug_assertions)]
+    crate::gc::compile_gc_point();
 
     // Compile the High-level IR
     let (iseq_code_ptrs, gc_offsets, iseq_calls) =
@@ -446,6 +450,9 @@ fn gen_iseq_body(cb: &mut CodeBlock, iseq: IseqPtr, mut version: IseqVersionRef,
 
             Ok((iseq_code_ptrs, gc_offsets, iseq_calls))
         })?;
+
+    #[cfg(debug_assertions)]
+    crate::gc::assert_compile_roots(function, cb, &gc_offsets);
 
     // Prepare for GC
     unsafe { version.as_mut() }.outgoing.extend(iseq_calls);
@@ -4221,7 +4228,7 @@ c_callable! {
             // Otherwise, attempt to compile the ISEQ. We have to mark_all_executable() beyond this point.
             let code_ptr = with_compile_time_stat(compile_time_ns, || function_stub_hit_body(cb, &iseq_call));
             if code_ptr.is_ok() {
-                if let Some(version) = payload.versions.last_mut() {
+                if let Some(version) = get_or_create_iseq_payload(iseq).versions.last_mut() {
                     unsafe { version.as_mut() }.incoming.push(iseq_call);
                 }
             }
@@ -4236,32 +4243,7 @@ c_callable! {
             code_ptr.raw_ptr(cb)
         };
 
-        // Skip disabling GC until we figure out whether stub_hit() would compile the ISEQ.
-        // Disabling GC would finish any lazy sweep here.
-        with_vm_lock_no_gc_disable(src_loc!(), || {
-            let payload = get_iseq_payload_ptr(unsafe { &*(iseq_call_ptr as *const IseqCall) }.iseq.get());
-            let cant_compile = !payload.is_null() && matches!(
-                unsafe { &*payload }.versions.last().map(|version| &unsafe { version.as_ref() }.status),
-                Some(IseqStatus::CantCompile(_)));
-
-            // If we know we can't compile the ISEQ, call stub_hit() without disabling GC.
-            if cant_compile || ZJITState::get_code_block().has_dropped_bytes() {
-                #[cfg(debug_assertions)]
-                let gc_count = unsafe { rb_gc_count() };
-                let code_ptr = stub_hit();
-                #[cfg(debug_assertions)]
-                assert_eq!(gc_count, unsafe { rb_gc_count() }, "GC must not run in function_stub_hit with the GC enabled");
-                return code_ptr;
-            }
-
-            // A compile needs the GC disabled. See: with_vm_lock()
-            let gc_disabled = unsafe { rb_gc_disable() }.test();
-            let code_ptr = stub_hit();
-            if !gc_disabled {
-                unsafe { rb_gc_enable(); }
-            }
-            code_ptr
-        })
+        with_vm_lock(src_loc!(), stub_hit)
     }
 }
 

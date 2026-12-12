@@ -13317,6 +13317,8 @@ desired_compaction_pages_i(struct heap_page *page, void *data)
  * object, that object should be pushed on the mark stack, and will
  * make a SEGV.
  */
+static VALUE gc_verify_compaction(VALUE self, bool toward_empty, bool expand_heap);
+
 static VALUE
 gc_verify_compaction_references(int argc, VALUE* argv, VALUE self)
 {
@@ -13334,7 +13336,12 @@ gc_verify_compaction_references(int argc, VALUE* argv, VALUE self)
     rb_get_kwargs(options, keywords, 0, 3, arguments);
     bool toward_empty = !UNDEF_P(arguments[0]) && SYMBOL_P(arguments[0]) && SYM2ID(arguments[0]) == rb_intern("empty");
     bool expand_heap = (!UNDEF_P(arguments[1]) && RTEST(arguments[1])) || (!UNDEF_P(arguments[2]) && RTEST(arguments[2]));
+    return gc_verify_compaction(self, toward_empty, expand_heap);
+}
 
+static VALUE
+gc_verify_compaction(VALUE self, bool toward_empty, bool expand_heap)
+{
     rb_objspace_t *objspace = rb_gc_get_objspace();
 
     /* This verification machinery (heap expansion, toward_empty page ordering, the
