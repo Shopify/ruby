@@ -5994,6 +5994,12 @@ impl Function {
                             ReceiverTypeResolution::StaticallyKnown { class } => SpecializedReceiver::Static { class },
                             ReceiverTypeResolution::Monomorphic { profiled_type }
                             | ReceiverTypeResolution::SkewedPolymorphic { profiled_type } => {
+                                // A polymorphic fallback only sees receivers that its dispatch arms
+                                // don't take, so a guard for the profiled type there would always fail.
+                                if reason == SendPolymorphicFallback {
+                                    self.push_insn_id(block, insn_id);
+                                    continue;
+                                }
                                 if self.policy.no_side_exits && can_dispatch {
                                     // Do "polymorphic" dispatch (the profile we know about and a
                                     // fallback) if we can't exit.
