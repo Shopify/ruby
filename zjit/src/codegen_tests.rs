@@ -3144,6 +3144,25 @@ fn test_compile_disables_gc_only_outside_main_ractor() {
 }
 
 #[test]
+fn test_compile_in_non_main_ractor_runs_no_gc() {
+    set_call_threshold(2);
+    crate::gc::set_compile_gc_stress(crate::gc::CompileGcStress::Full);
+    assert_snapshot!(inspect(r#"
+        def in_main(n) = n + 1
+        def in_ractor(n) = n + 1
+        def gc_count_in_compile(name)
+          __send__(name, 1)
+          count = GC.count
+          __send__(name, 1)
+          GC.count - count
+        end
+        in_main = gc_count_in_compile(:in_main)
+        [in_main > 0, Ractor.new { gc_count_in_compile(:in_ractor) }.value]
+    "#), @"[true, 0]");
+    crate::gc::set_compile_gc_stress(crate::gc::CompileGcStress::Off);
+}
+
+#[test]
 fn test_compacting_gc_while_emitting_code() {
     set_call_threshold(2);
     eval(r#"
