@@ -2156,6 +2156,13 @@ impl Assembler
             });
         }
 
+        // LIR lives in Rust heap memory the GC doesn't scan. Keep VALUE operands alive and
+        // unmoved until the code is published with append_gc_offsets().
+        insn.for_each_operand(|opnd| match opnd {
+            Opnd::Value(value) => crate::gc::pin_for_compile(value),
+            Opnd::None | Opnd::VReg { .. } | Opnd::Imm(_) | Opnd::UImm(_) | Opnd::Mem(_) | Opnd::Reg(_) => {}
+        });
+
         self.idx += 1;
 
         self.current_block().push_insn(insn);

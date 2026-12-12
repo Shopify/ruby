@@ -5854,6 +5854,23 @@ gc_stress_set_m(rb_execution_context_t *ec, VALUE self, VALUE flag)
     return flag;
 }
 
+// For ZJIT's test hook that runs a GC at every allocation in a compile
+void
+rb_gc_stress_set(VALUE flag)
+{
+    rb_gc_impl_stress_set(rb_gc_get_objspace(), flag);
+}
+
+// For ZJIT's test hook: move every movable object, without a method call, which is not
+// allowed under the VM lock
+void
+rb_gc_verify_compaction_toward_empty(void)
+{
+#if GC_CAN_COMPILE_COMPACTION && !USE_MODULAR_GC
+    gc_verify_compaction(rb_mGC, true, true);
+#endif
+}
+
 void
 rb_gc_initial_stress_set(VALUE flag)
 {
