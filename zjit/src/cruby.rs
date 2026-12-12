@@ -1134,34 +1134,15 @@ pub fn with_vm_lock<F, R>(loc: SourceLocation, func: F) -> R
 where
     F: FnOnce() -> R + UnwindSafe,
 {
-    with_vm_lock_impl(loc, true, func)
-}
-
-/// Like [with_vm_lock], but leaves the GC enabled. `func` must not allocate on the Ruby heap.
-pub fn with_vm_lock_no_gc_disable<F, R>(loc: SourceLocation, func: F) -> R
-where
-    F: FnOnce() -> R + UnwindSafe,
-{
-    with_vm_lock_impl(loc, false, func)
-}
-
-fn with_vm_lock_impl<F, R>(loc: SourceLocation, disable_gc: bool, func: F) -> R
-where
-    F: FnOnce() -> R + UnwindSafe,
-{
     let file = loc.file.as_ptr();
     let line = loc.line;
     let mut recursive_lock_level: c_uint = 0;
 
     unsafe { rb_jit_vm_lock_then_barrier(&mut recursive_lock_level, file, line) };
-    // Ensure GC is off while we have the VM lock because:
-    //   1. We create many transient Rust collections that hold VALUEs during compilation.
-    //      It's extremely tricky to properly marked and reference update these, not to
-    //      mention the overhead and ergonomics issues.
-    //   2. If we yield to the GC while compiling, it re-enters our mark and update functions.
-    //      This breaks `&mut` exclusivity since mark functions derive fresh `&mut` from statics
-    //      while there is a stack frame below it that has an overlapping `&mut`. That's UB.
-    let gc_disabled_pre_call = !disable_gc || unsafe { rb_gc_disable() }.test();
+    // The GC may run in `func`, which keeps objects alive with gc::pin_for_compile(). A non-main
+    // Ractor's local GC doesn't mark them, so keep the GC off there. Checked after the barrier.
+    let gc_disabled_pre_call = unsafe { rb_jit_main_ractor_p() } || unsafe { rb_gc_disable() }.test();
+    crate::gc::enter_jit_lock();
 
     let ret = match catch_unwind(func) {
         Ok(result) => result,
@@ -1181,6 +1162,7 @@ where
         }
     };
 
+    crate::gc::leave_jit_lock();
     unsafe {
         if !gc_disabled_pre_call {
             rb_gc_enable();
@@ -1194,37 +1176,23 @@ where
 /// The VM lock held while running [with_vm_lock_lazy_barrier]'s closure.
 pub struct VmLock {
     barrier: bool,
-    gc_disabled: bool,
-    gc_was_disabled: bool,
 }
 
 impl VmLock {
-    /// Stop other Ractors, e.g. to read classes that they may change without the VM lock.
-    /// Releases the VM lock while waiting for them, so recheck anything read under it
-    /// before this call.
+    /// Stop other Ractors, e.g. to read classes that they may change without the VM lock
+    /// or to patch code. Releases the VM lock while waiting for them, so recheck anything
+    /// read under it before this call.
     pub fn barrier(&mut self) {
         if !self.barrier {
             unsafe { rb_vm_barrier() };
             self.barrier = true;
         }
     }
-
-    /// Stop other Ractors so code can be patched and disable GC, as [with_vm_lock] does.
-    /// Disabling GC finishes lazy sweeping, so call [VmLock::barrier] instead when there may
-    /// be no code to patch.
-    pub fn barrier_and_disable_gc(&mut self) {
-        self.barrier();
-        if !self.gc_disabled {
-            self.gc_was_disabled = unsafe { rb_gc_disable() }.test();
-            self.gc_disabled = true;
-        }
-    }
 }
 
 /// Acquire the VM lock without stopping other Ractors and run `func`. Enough to read or
 /// update [crate::invariants::Invariants], whose writers all hold the VM lock; `func` must
-/// call [VmLock::barrier_and_disable_gc] before patching code. GC stays enabled until then, so
-/// `func` must not allocate Ruby objects before it.
+/// call [VmLock::barrier] before patching code.
 pub fn with_vm_lock_lazy_barrier<F, R>(loc: SourceLocation, func: F) -> R
 where
     F: FnOnce(&mut VmLock) -> R,
@@ -1234,7 +1202,7 @@ where
     let mut recursive_lock_level: c_uint = 0;
 
     unsafe { rb_jit_vm_lock(&mut recursive_lock_level, file, line) };
-    let mut lock = VmLock { barrier: false, gc_disabled: false, gc_was_disabled: false };
+    let mut lock = VmLock { barrier: false };
 
     let ret = match catch_unwind(AssertUnwindSafe(|| func(&mut lock))) {
         Ok(result) => result,
@@ -1254,12 +1222,7 @@ where
         }
     };
 
-    unsafe {
-        if lock.gc_disabled && !lock.gc_was_disabled {
-            rb_gc_enable();
-        }
-        rb_jit_vm_unlock(&mut recursive_lock_level, file, line);
-    }
+    unsafe { rb_jit_vm_unlock(&mut recursive_lock_level, file, line) };
 
     ret
 }

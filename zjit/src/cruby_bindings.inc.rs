@@ -2330,6 +2330,7 @@ unsafe extern "C" {
         buff_size: usize,
         obj: VALUE,
     ) -> *const ::std::os::raw::c_char;
+    pub fn rb_gc_stress_set(flag: VALUE);
     pub fn rb_gc_handle_weak_references_alive_p(
         objspace: *mut ::std::os::raw::c_void,
         obj: VALUE,
@@ -2619,6 +2620,7 @@ unsafe extern "C" {
     pub fn rb_set_cfp_sp(cfp: *mut rb_control_frame_struct, sp: *mut VALUE);
     pub fn rb_jit_shape_complex_p(shape_id: shape_id_t) -> bool;
     pub fn rb_jit_multi_ractor_p() -> bool;
+    pub fn rb_jit_main_ractor_p() -> bool;
     pub fn rb_jit_constcache_shareable(ice: *const iseq_inline_constant_cache_entry) -> bool;
     pub fn rb_jit_const_path_aref(const_path: rb_const_path_t, index: usize) -> ID;
     pub fn rb_jit_const_path_absolute_p(const_path: rb_const_path_t) -> bool;

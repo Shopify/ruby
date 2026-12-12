@@ -55,7 +55,7 @@ impl Profiler {
 /// The profiler must not allocate on the Ruby heap.
 #[unsafe(no_mangle)]
 pub extern "C" fn rb_zjit_profile_insn(bare_opcode: u32, ec: EcPtr) {
-    with_vm_lock_no_gc_disable(src_loc!(), || {
+    with_vm_lock(src_loc!(), || {
         with_time_stat(profile_time_ns, || profile_insn(bare_opcode as ruby_vminsn_type, ec));
     });
 }
@@ -393,6 +393,12 @@ impl ProfiledType {
 
     pub fn class(&self) -> VALUE {
         debug_assert!(!self.flags.is_shape_only(), "shape-only ProfiledType has no class");
+        self.class
+    }
+
+    /// The object this profile entry refers to, for GC purposes. Unlike [Self::class], valid for
+    /// any entry; [IseqProfile::each_object] marks the same field.
+    pub fn gc_ref(&self) -> VALUE {
         self.class
     }
 

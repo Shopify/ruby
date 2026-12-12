@@ -5854,6 +5854,13 @@ gc_stress_set_m(rb_execution_context_t *ec, VALUE self, VALUE flag)
     return flag;
 }
 
+// For ZJIT's test hook that runs a GC at every allocation in a compile
+void
+rb_gc_stress_set(VALUE flag)
+{
+    rb_gc_impl_stress_set(rb_gc_get_objspace(), flag);
+}
+
 void
 rb_gc_initial_stress_set(VALUE flag)
 {

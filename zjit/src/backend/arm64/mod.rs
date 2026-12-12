@@ -1138,6 +1138,10 @@ impl Assembler {
         let insns = &self.basic_blocks[0].insns;
 
         while let Some(insn) = insns.get(insn_idx) {
+            #[cfg(debug_assertions)]
+            if insn_idx % 32 == 0 {
+                crate::gc::compile_gc_point();
+            }
             match insn {
                 Insn::Comment(text) => {
                     cb.add_comment(text);
