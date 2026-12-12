@@ -26095,6 +26095,92 @@ mod hir_opt_tests {
     }
 
     #[test]
+    fn test_send_on_method_entry_cfunc_with_block_megamorphic() {
+        set_call_threshold(8);
+        eval("
+            Base = Struct.new(:a)
+            class S1 < Base; end; class S2 < Base; end; class S3 < Base; end
+            class S4 < Base; end; class S5 < Base; end; class S6 < Base; end
+            def test(o) = o.each_pair { |_, v| v }
+            [S1, S2, S3, S4, S5, S6].each { |s| test(s.new(1)) }
+            [S1, S2, S3, S4, S5, S6].each { |s| test(s.new(1)) }
+        ");
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:5:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :o@0x1000
+          Jump bb3(v1, v3)
+        bb2():
+          EntryPoint JIT(0)
+          v6:BasicObject = LoadArg :self@0
+          v7:BasicObject = LoadArg :o@1
+          Jump bb3(v6, v7)
+        bb3(v9:BasicObject, v10:BasicObject):
+          CondBranchHasType v10, ObjectSubclass[class_exact:S1], bb6(), bb7()
+        bb6():
+          v25:ObjectSubclass[class_exact:S1] = RefineType v10, ObjectSubclass[class_exact:S1]
+          PatchPoint NoSingletonClass(S1@0x1008)
+          PatchPoint MethodRedefined(S1@0x1008, each_pair@0x1010, cme:0x1018)
+          v30:BasicObject = CCallWithFrame v25, :Struct#each_pair@0x1040, block=0x1048
+          Jump bb4(v30)
+        bb7():
+          CondBranchHasType v10, ObjectSubclass[class_exact:S3], bb8(), bb9()
+        bb8():
+          v33:ObjectSubclass[class_exact:S3] = RefineType v10, ObjectSubclass[class_exact:S3]
+          PatchPoint NoSingletonClass(S3@0x1068)
+          PatchPoint MethodRedefined(S3@0x1068, each_pair@0x1010, cme:0x1018)
+          v38:BasicObject = CCallWithFrame v33, :Struct#each_pair@0x1040, block=0x1048
+          Jump bb4(v38)
+        bb9():
+          CondBranchHasType v10, ObjectSubclass[class_exact:S4], bb10(), bb11()
+        bb10():
+          v41:ObjectSubclass[class_exact:S4] = RefineType v10, ObjectSubclass[class_exact:S4]
+          PatchPoint NoSingletonClass(S4@0x1070)
+          PatchPoint MethodRedefined(S4@0x1070, each_pair@0x1010, cme:0x1018)
+          v46:BasicObject = CCallWithFrame v41, :Struct#each_pair@0x1040, block=0x1048
+          Jump bb4(v46)
+        bb11():
+          CondBranchHasType v10, ObjectSubclass[class_exact:S5], bb12(), bb13()
+        bb12():
+          v49:ObjectSubclass[class_exact:S5] = RefineType v10, ObjectSubclass[class_exact:S5]
+          PatchPoint NoSingletonClass(S5@0x1078)
+          PatchPoint MethodRedefined(S5@0x1078, each_pair@0x1010, cme:0x1018)
+          v54:BasicObject = CCallWithFrame v49, :Struct#each_pair@0x1040, block=0x1048
+          Jump bb4(v54)
+        bb13():
+          CondBranchHasType v10, ObjectSubclass[class_exact:S6], bb14(), bb5()
+        bb14():
+          v57:ObjectSubclass[class_exact:S6] = RefineType v10, ObjectSubclass[class_exact:S6]
+          PatchPoint NoSingletonClass(S6@0x1080)
+          PatchPoint MethodRedefined(S6@0x1080, each_pair@0x1010, cme:0x1018)
+          v62:BasicObject = CCallWithFrame v57, :Struct#each_pair@0x1040, block=0x1048
+          Jump bb4(v62)
+        bb5():
+          PatchPoint MethodRedefined(S1@0x1008, each_pair@0x1010, cme:0x1018)
+          v66:StaticSymbol[:each_pair] = Const Value(VALUE(0x1088))
+          v67:RubyValue = CCall v10, :rb_zjit_cached_cme@0x1090, v66
+          v68:CallableMethodEntry[VALUE(0x1018)] = Const Value(VALUE(0x1018))
+          v69:CBool = IsBitEqual v67, v68
+          CondBranch v69, bb15(), bb16()
+        bb15():
+          v72:BasicObject = CCallWithFrame v10, :Struct#each_pair@0x1040, block=0x1048
+          Jump bb17(v72)
+        bb16():
+          v74:BasicObject = Send v10, 0x1048, :each_pair # SendFallbackReason: Send: receiver class doesn't call the profiled method
+          Jump bb17(v74)
+        bb17(v76:BasicObject):
+          Jump bb4(v76)
+        bb4(v23:BasicObject):
+          PatchPoint NoEPEscape(test)
+          CheckInterrupts
+          Return v23
+        ");
+    }
+
+    #[test]
     fn test_send_on_method_entry_shared_by_profiled_classes_on_fallback() {
         set_call_threshold(4);
         eval("
