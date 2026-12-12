@@ -3058,47 +3058,42 @@ fn test_compile_over_mem_size_by_temporary_memory_keeps_compiling() {
     assert!(unsafe { crate::state::rb_zjit_compiling_p });
 }
 
+// These tests depend on how the GC paces lazy sweeping, so they may go flaky when that changes.
+// They only check a performance property, so feel free to remove them then.
 #[test]
-fn test_stub_hit_keeps_gc_enabled_only_for_uncompilable_callees() {
+fn test_compile_keeps_lazy_sweep_pending() {
     set_inline_threshold(0);
     set_call_threshold(2);
     assert_snapshot!(inspect(r#"
-        # Compile each kaller with a function stub for its callee, which stays uncompiled
-        bodies = ["n", "n", "::RubyVM::ZJIT.induce_compile_failure!; n"]
-        bodies.each_with_index do |body, i|
-          eval "def callee#{i}(n) = (#{body})\ndef kaller#{i}(run) = run ? callee#{i}(1) : nil"
-          send(:"kaller#{i}", true)
-          3.times { send(:"kaller#{i}", false) }
+        def lazy_sweep_pending?
+          10.times do
+            100_000.times { "x" * 20 }
+            GC.start(immediate_sweep: false)
+            return true if GC.latest_gc_info(:state) == :sweeping
+          end
+          false
         end
+        lazy_sweep_pending?; lazy_sweep_pending?
 
-        # Compiling a callee at its stub hit disables the GC, and then leaves it as it was
-        kaller0(true)
-        enabled = !GC.disable
-        kaller1(true)
-        disabled = GC.enable
+        def callee(n) = n + 1
+        def kaller(run) = run ? callee(1) : nil
+        kaller(true)
+        3.times { kaller(false) }
 
-        # A stub hit on a callee that failed to compile keeps the GC enabled, so it doesn't finish
-        # a lazy sweep. Leave garbage on every page so that a sweep step doesn't sweep them all.
-        # This depends on how the GC paces lazy sweeping and on when ZJIT profiles the interpreter.
-        # It only checks a performance property, so feel free to remove it if it goes flaky.
-        keep = []
-        200_000.times { |i| object = Object.new; keep << object if i.even? }
-        def stub_hit_while_sweeping
-          count = GC.count
-          # Freeze the object so that the allocation isn't elided
-          Object.new.freeze while GC.count == count
-          [GC.latest_gc_info(:state), kaller2(true), GC.latest_gc_info(:state)]
-        end
-        # Compile it, since profiling the interpreter also disables the GC
-        3.times { stub_hit_while_sweeping }
-        [enabled, disabled, stub_hit_while_sweeping]
-    "#), @"[true, true, [:sweeping, 1, :sweeping]]");
+        def entry(n) = [n].map { |x| x.to_s }
+        entry(1)
+        pending = lazy_sweep_pending?
+        entry(1)
+        compiled_at_entry = [pending, GC.latest_gc_info(:state)]
+
+        pending = lazy_sweep_pending?
+        kaller(true)
+        [compiled_at_entry, [pending, GC.latest_gc_info(:state)]]
+    "#), @"[[true, :sweeping], [true, :sweeping]]");
 }
 
-// This test depends on how the GC paces lazy sweeping, so it may go flaky when that changes.
-// It only checks a performance property, so feel free to remove it then.
 #[test]
-fn test_constant_state_changed_disables_gc_only_to_patch() {
+fn test_constant_state_changed_keeps_lazy_sweep_pending() {
     set_call_threshold(100);
     assert_snapshot!(inspect(r#"
         def lazy_sweep_pending?
@@ -3114,22 +3109,120 @@ fn test_constant_state_changed_disables_gc_only_to_patch() {
         def read_const = HookTestPatched
         200.times { read_const }
 
-        # Disabling the GC would finish the lazy sweep, which leaves the GC state :none
         pending = lazy_sweep_pending?
         Object.const_set(:HookTestConst, 1)
         nothing_to_patch = [pending, GC.latest_gc_info(:state)]
 
-        # A definition in a class that read_const can't see keeps its code
-        other = Module.new
         pending = lazy_sweep_pending?
-        other.const_set(:HookTestPatched, 2)
+        Module.new.const_set(:HookTestPatched, 2)
         all_kept = [pending, GC.latest_gc_info(:state)]
 
-        # Patching the code that reads the constant takes the barrier, which disables the GC
         pending = lazy_sweep_pending?
         Object.send(:remove_const, :HookTestPatched)
         [nothing_to_patch, all_kept, [pending, GC.latest_gc_info(:state)]]
-    "#), @"[[true, :sweeping], [true, :sweeping], [true, :none]]");
+    "#), @"[[true, :sweeping], [true, :sweeping], [true, :sweeping]]");
+}
+
+#[test]
+fn test_stub_hit_compile_keeps_gc_disable_state() {
+    set_call_threshold(2);
+    assert_snapshot!(inspect(r#"
+        def callee0(n) = n
+        def callee1(n) = n
+        def kaller0(run) = run ? callee0(1) : nil
+        def kaller1(run) = run ? callee1(1) : nil
+        kaller0(true); kaller0(false); kaller0(false)
+        kaller1(true); kaller1(false); kaller1(false)
+
+        kaller0(true)
+        enabled = !GC.disable
+        kaller1(true)
+        disabled = GC.enable
+        [enabled, disabled]
+    "#), @"[true, true]");
+}
+
+#[test]
+fn test_compile_disables_gc_only_outside_main_ractor() {
+    set_call_threshold(2);
+    assert_snapshot!(inspect(r#"
+        def lazy_sweep_pending?
+          10.times do
+            100_000.times { "x" * 20 }
+            GC.start(immediate_sweep: false)
+            return true if GC.latest_gc_info(:state) == :sweeping
+          end
+          false
+        end
+        lazy_sweep_pending?; lazy_sweep_pending?
+
+        def compile_while_sweeping(name)
+          eval "def #{name}(n) = n + 1"
+          send(name, 1)
+          pending = lazy_sweep_pending?
+          send(name, 1)
+          [pending, GC.latest_gc_info(:state)]
+        end
+        r = Ractor.new { Ractor.receive; 5.times.map { |i| i * 2 } }
+        with_ractor = compile_while_sweeping(:with_ractor)
+        r.send(nil)
+        [with_ractor, r.value, compile_while_sweeping(:after_ractor)]
+    "#), @"[[true, :sweeping], [0, 2, 4, 6, 8], [true, :sweeping]]");
+}
+
+#[test]
+fn test_compile_in_non_main_ractor_runs_no_gc() {
+    set_call_threshold(2);
+    crate::gc::set_compile_gc_stress(crate::gc::CompileGcStress::Full);
+    assert_snapshot!(inspect(r#"
+        def in_main(n) = n + 1
+        def in_ractor(n) = n + 1
+        def gc_count_in_compile(name)
+          __send__(name, 1)
+          count = GC.count
+          __send__(name, 1)
+          GC.count - count
+        end
+        in_main = gc_count_in_compile(:in_main)
+        [in_main > 0, Ractor.new { gc_count_in_compile(:in_ractor) }.value]
+    "#), @"[true, 0]");
+    crate::gc::set_compile_gc_stress(crate::gc::CompileGcStress::Off);
+}
+
+#[test]
+fn test_compacting_gc_while_emitting_code() {
+    set_call_threshold(2);
+    eval(r#"
+        body = (0...300).map { |k| "u#{k} = n + #{k}" }.join("\n")
+        eval "def big(n)\n#{body}\nu299\nend"
+        big(1)
+    "#);
+    let start = crate::state::ZJITState::get_code_block().get_write_pos();
+    crate::gc::set_compile_gc_stress(crate::gc::CompileGcStress::Compact);
+    assert_snapshot!(inspect("big(1); big(1)"), @"300");
+    crate::gc::set_compile_gc_stress(crate::gc::CompileGcStress::Off);
+    let code_size = crate::state::ZJITState::get_code_block().get_write_pos() - start;
+    assert!(code_size > 2 * usize::try_from(unsafe { rb_jit_get_page_size() }).unwrap(), "{code_size}");
+}
+
+#[test]
+fn test_iseqs_freed_while_compiling() {
+    set_call_threshold(2);
+    eval(r#"
+        def churn(n)
+          n.times do |i|
+            klass = Class.new
+            klass.class_eval("def f(x) = x + #{i}")
+            object = klass.new
+            3.times { object.f(1) }
+          end
+        end
+        def kaller(n) = [n].map { |x| x + 1 }
+        churn(50)
+    "#);
+    crate::gc::set_compile_gc_stress(crate::gc::CompileGcStress::Lazy);
+    assert_snapshot!(inspect("churn(50); kaller(1); kaller(1)"), @"[2]");
+    crate::gc::set_compile_gc_stress(crate::gc::CompileGcStress::Off);
 }
 
 #[test]

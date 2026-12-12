@@ -1501,6 +1501,253 @@ pub enum Insn {
     Unreachable,
 }
 
+impl Insn {
+    /// Call `f` with every GC-managed object this instruction refers to: VALUEs, and pointers to
+    /// ISEQs and CMEs. Compilation uses it to keep those objects alive and unmoved while the
+    /// instruction exists (see `pin_for_compile`). The match is exhaustive on purpose: a new
+    /// variant that holds a reference has to be added here.
+    pub fn for_each_gc_ref(&self, f: &mut impl FnMut(VALUE)) {
+        fn ptr<T>(f: &mut impl FnMut(VALUE), ptr: *const T) { f(VALUE(ptr as usize)) }
+        fn ty(f: &mut impl FnMut(VALUE), ty: &Type) { if let Some(val) = ty.gc_ref() { f(val) } }
+        fn konst(f: &mut impl FnMut(VALUE), val: &Const) {
+            match val {
+                Const::Value(val) => f(*val),
+                // CPtr points to memory that the GC doesn't move, such as an ISEQ's bytecode
+                Const::CPtr(_)
+                | Const::CBool(_)
+                | Const::CInt8(_)
+                | Const::CInt16(_)
+                | Const::CInt32(_)
+                | Const::CInt64(_)
+                | Const::CUInt8(_)
+                | Const::CUInt16(_)
+                | Const::CUInt32(_)
+                | Const::CAttrIndex(_)
+                | Const::CShape(_)
+                | Const::CUInt64(_)
+                | Const::CDouble(_) => {}
+            }
+        }
+        fn block(f: &mut impl FnMut(VALUE), block: &Option<BlockHandler>) {
+            match block {
+                Some(BlockHandler::BlockIseq(iseq)) => ptr(f, *iseq),
+                Some(BlockHandler::BlockArg) | Some(BlockHandler::BlockArgProc(_)) | None => {}
+            }
+        }
+        fn invariant(f: &mut impl FnMut(VALUE), invariant: &Invariant) {
+            match invariant {
+                Invariant::MethodRedefined { klass, cme, .. } => { f(*klass); ptr(f, *cme) }
+                Invariant::NoEPEscape(iseq) => ptr(f, *iseq),
+                Invariant::NoSingletonClass { klass } => f(*klass),
+                Invariant::StableConstantNames { cref, .. } => { if let Some(cref) = cref { ptr(f, cref.as_ptr()) } }
+                Invariant::BOPRedefined { .. }
+                | Invariant::NoTracePoint
+                | Invariant::NoNewObjHook
+                | Invariant::SingleRactorMode
+                | Invariant::RootBoxOnly => {}
+            }
+        }
+        fn reason(f: &mut impl FnMut(VALUE), reason: &SideExitReason) {
+            match reason {
+                SideExitReason::GuardType(guard_type) => ty(f, guard_type),
+                SideExitReason::PatchPoint(inv) => invariant(f, inv),
+                SideExitReason::UnhandledNewarraySend(_)
+                | SideExitReason::UnhandledDuparraySend(_)
+                | SideExitReason::UnknownSpecialVariable(_)
+                | SideExitReason::UnhandledHIRThrow
+                | SideExitReason::UnhandledHIRInvokeBuiltin
+                | SideExitReason::UnhandledHIRUnknown(_)
+                | SideExitReason::UnhandledYARVInsn(_)
+                | SideExitReason::UnhandledCallType(_)
+                | SideExitReason::UnhandledBlockArg
+                | SideExitReason::BlockArgNotNil
+                | SideExitReason::TooManyKeywordParameters
+                | SideExitReason::FixnumAddOverflow
+                | SideExitReason::FixnumSubOverflow
+                | SideExitReason::FixnumMultOverflow
+                | SideExitReason::FixnumLShiftOverflow
+                | SideExitReason::GuardShape(_)
+                | SideExitReason::ExpandArray
+                | SideExitReason::GuardNotFrozen
+                | SideExitReason::GuardNotShared
+                | SideExitReason::GuardLess
+                | SideExitReason::GuardGreaterEq
+                | SideExitReason::GuardIOBufferReadable
+                | SideExitReason::GuardSuperMethodEntry
+                | SideExitReason::CalleeSideExit
+                | SideExitReason::Interrupt
+                | SideExitReason::InvokeBlockHandlerNotIseq
+                | SideExitReason::InvokeBlockIseqChanged
+                | SideExitReason::BlockParamWbRequired
+                | SideExitReason::StackOverflow
+                | SideExitReason::FixnumModByZero
+                | SideExitReason::FixnumDivByZero
+                | SideExitReason::BoxFixnumOverflow
+                | SideExitReason::CallerSplatLengthMismatch
+                | SideExitReason::CallerSplatRuby2Keywords
+                | SideExitReason::DirectiveInduced
+                | SideExitReason::SendWhileTracing
+                | SideExitReason::NoProfileSend
+                | SideExitReason::NoProfileGetIvar
+                | SideExitReason::NoProfileSetIvar
+                | SideExitReason::InvokeBlockNotIfunc
+                | SideExitReason::OnceNotDone => {}
+            }
+        }
+
+        match self {
+            Insn::Const { val } => konst(f, val),
+            Insn::LoadArg { val_type, .. } => ty(f, val_type),
+            Insn::DupArrayInclude { ary, .. } => f(*ary),
+            Insn::ObjectAllocClass { class, .. } => f(*class),
+            Insn::Defined { obj, pushval, .. } => { f(*obj); f(*pushval) }
+            Insn::DefinedIvar { pushval, .. } => f(*pushval),
+            Insn::LoadField { return_type, .. } => ty(f, return_type),
+            Insn::Snapshot { state } => {
+                // pc points into the ISEQ's bytecode, which the GC doesn't move
+                let FrameState { iseq, insn_idx: _, pc: _, stack: _, locals: _, spilled_locals: _, caller: _, depth: _ } = &**state;
+                ptr(f, *iseq)
+            }
+            Insn::CondBranchHasType(data) => ty(f, &data.expected),
+            Insn::CCall { owner, return_type, .. } => { f(*owner); ty(f, return_type) }
+            Insn::CCallWithFrame(data) => { ptr(f, data.cme); ty(f, &data.return_type); block(f, &data.block) }
+            Insn::CCallVariadic(data) => { ptr(f, data.cme); ty(f, &data.return_type); block(f, &data.block) }
+            Insn::Send { block: send_block, .. } => block(f, send_block),
+            Insn::SendForward { blockiseq, .. }
+            | Insn::InvokeSuper { blockiseq, .. }
+            | Insn::InvokeSuperForward { blockiseq, .. } => ptr(f, *blockiseq),
+            Insn::InvokeBlockIseqDirect { iseq, .. } => ptr(f, *iseq),
+            Insn::SendDirect(data) => { ptr(f, data.cme); ptr(f, data.iseq); block(f, &data.block) }
+            Insn::PushInlineFrame { iseq, cme, block: frame_block, .. } => { ptr(f, *iseq); ptr(f, *cme); block(f, frame_block) }
+            Insn::PopInlineFrame { iseq, .. } => ptr(f, *iseq),
+            Insn::InvokeBuiltin { return_type, .. } => ty(f, return_type),
+            Insn::RefineType { new_type, .. } => ty(f, new_type),
+            Insn::GuardType { guard_type, .. } => ty(f, guard_type),
+            Insn::GuardBitEquals { expected, reason: exit_reason, .. } => { konst(f, expected); reason(f, exit_reason) }
+            Insn::GuardAnyBitSet { mask, reason: exit_reason, .. }
+            | Insn::GuardNoBitsSet { mask, reason: exit_reason, .. } => { konst(f, mask); reason(f, exit_reason) }
+            Insn::GuardNotNull { reason: exit_reason, .. }
+            | Insn::GuardGreaterEq { reason: exit_reason, .. }
+            | Insn::GuardLess { reason: exit_reason, .. }
+            | Insn::SideExit { reason: exit_reason, .. } => reason(f, exit_reason),
+            Insn::PatchPoint { invariant: inv, .. } => invariant(f, inv),
+            Insn::Comment { .. }
+            | Insn::Param
+            | Insn::Entries { .. }
+            | Insn::StringCopy { .. }
+            | Insn::StringIntern { .. }
+            | Insn::StringConcat { .. }
+            | Insn::StringCoderange { .. }
+            | Insn::StringGetbyte { .. }
+            | Insn::StringByteslice { .. }
+            | Insn::StringSetbyteFixnum { .. }
+            | Insn::StringAppend { .. }
+            | Insn::StringAppendCodepoint { .. }
+            | Insn::StringEqual { .. }
+            | Insn::LoadFixnum { .. }
+            | Insn::ToRegexp { .. }
+            | Insn::PutSpecialObject { .. }
+            | Insn::ToArray { .. }
+            | Insn::ToNewArray { .. }
+            | Insn::NewArray { .. }
+            | Insn::NewHash { .. }
+            | Insn::NewRange { .. }
+            | Insn::NewRangeFixnum { .. }
+            | Insn::ArrayDup { .. }
+            | Insn::ArrayHash { .. }
+            | Insn::ArrayMax { .. }
+            | Insn::ArrayMin { .. }
+            | Insn::ArrayInclude { .. }
+            | Insn::ArrayPackBuffer { .. }
+            | Insn::ArrayExtend { .. }
+            | Insn::ArrayPush { .. }
+            | Insn::ArrayAref { .. }
+            | Insn::ArrayArefChecked { .. }
+            | Insn::ArrayStore { .. }
+            | Insn::ArrayPop { .. }
+            | Insn::ArrayLength { .. }
+            | Insn::AdjustBounds { .. }
+            | Insn::HashAref { .. }
+            | Insn::HashAset { .. }
+            | Insn::HashDup { .. }
+            | Insn::ObjectAlloc { .. }
+            | Insn::Test { .. }
+            | Insn::IsMethodCfunc { .. }
+            | Insn::IsBitEqual { .. }
+            | Insn::IsBitNotEqual { .. }
+            | Insn::BoxBool { .. }
+            | Insn::BoolNegate { .. }
+            | Insn::BoxFixnum { .. }
+            | Insn::UnboxFixnum { .. }
+            | Insn::FixnumAref { .. }
+            | Insn::GetConstant { .. }
+            | Insn::GetConstantPath { .. }
+            | Insn::IsBlockGiven { .. }
+            | Insn::FixnumBitCheck { .. }
+            | Insn::IsA { .. }
+            | Insn::CheckMatch { .. }
+            | Insn::GetGlobal { .. }
+            | Insn::SetGlobal { .. }
+            | Insn::GetIvar { .. }
+            | Insn::SetIvar { .. }
+            | Insn::LoadPC
+            | Insn::LoadEC
+            | Insn::LoadSP
+            | Insn::LoadSelf
+            | Insn::StoreField { .. }
+            | Insn::WriteBarrier { .. }
+            | Insn::IsBlockParamModified { .. }
+            | Insn::GetBlockParam { .. }
+            | Insn::SymToProc { .. }
+            | Insn::SetLocal { .. }
+            | Insn::GetSpecialSymbol { .. }
+            | Insn::GetSpecialNumber { .. }
+            | Insn::GetClassVar { .. }
+            | Insn::SetClassVar { .. }
+            | Insn::GetEP { .. }
+            | Insn::Jump { .. }
+            | Insn::CondBranch { .. }
+            | Insn::InvokeBlock { .. }
+            | Insn::InvokeBlockIfunc { .. }
+            | Insn::InvokeProc { .. }
+            | Insn::EntryPoint { .. }
+            | Insn::Return { .. }
+            | Insn::Throw { .. }
+            | Insn::FixnumAdd { .. }
+            | Insn::FixnumSub { .. }
+            | Insn::FixnumMult { .. }
+            | Insn::FixnumDiv { .. }
+            | Insn::FixnumMod { .. }
+            | Insn::FixnumEq { .. }
+            | Insn::FixnumLt { .. }
+            | Insn::FixnumLe { .. }
+            | Insn::FixnumGt { .. }
+            | Insn::FixnumGe { .. }
+            | Insn::FixnumAnd { .. }
+            | Insn::FixnumOr { .. }
+            | Insn::FixnumXor { .. }
+            | Insn::IntAdd { .. }
+            | Insn::IntLt { .. }
+            | Insn::IntAnd { .. }
+            | Insn::IntOr { .. }
+            | Insn::FixnumLShift { .. }
+            | Insn::FixnumRShift { .. }
+            | Insn::FloatAdd { .. }
+            | Insn::FloatSub { .. }
+            | Insn::FloatMul { .. }
+            | Insn::FloatDiv { .. }
+            | Insn::FloatToInt { .. }
+            | Insn::AnyToString { .. }
+            | Insn::FixnumToString { .. }
+            | Insn::IncrCounter { .. }
+            | Insn::IncrCounterPtr { .. }
+            | Insn::CheckInterrupts { .. }
+            | Insn::BreakPoint
+            | Insn::Unreachable => {}
+        }
+    }
+}
+
 /// Macro that enumerates all operands of an Insn, dispatching to caller-provided
 /// `$visit_one` macro for a single InsnId field and `$visit_many` macro for a
 /// slice/Vec of InsnIds. Used by both `for_each_operand` and `for_each_operand_mut`.
@@ -3441,6 +3688,9 @@ impl Function {
 
     // Add an instruction to the function without adding it to any block
     fn new_insn(&mut self, insn: Insn) -> InsnId {
+        // Instructions live in Rust heap memory the GC doesn't scan. Keep what they refer to
+        // alive and unmoved while compiling.
+        insn.for_each_gc_ref(&mut crate::gc::pin_for_compile);
         let id = InsnId::from(self.insns.len());
         if insn.has_output() {
             self.insn_types.push(types::Any);
@@ -3672,6 +3922,21 @@ impl Function {
     }
 
     /// Return the number of instructions
+    /// Assert that every object this function refers to is pinned by [crate::gc::pin_for_compile].
+    #[cfg(debug_assertions)]
+    pub fn assert_gc_refs_pinned(&self) {
+        let mut check = crate::gc::assert_pinned_for_compile;
+        check(VALUE::from(self.iseq));
+        for insn in self.insns.iter() {
+            insn.for_each_gc_ref(&mut check);
+        }
+        for ty in self.insn_types.iter() {
+            if let Some(obj) = ty.gc_ref() {
+                check(obj);
+            }
+        }
+    }
+
     pub fn num_insns(&self) -> usize {
         self.insns.len()
     }
@@ -6150,7 +6415,9 @@ impl Function {
                         // compilation's. The runtime guard walks from the live CFP, which is
                         // the callee's CFP for inlined code, so the profile lookup must agree.
                         let local_payload = get_or_create_iseq_payload(frame_state_iseq);
-                        let Some(current_cme) = local_payload.profile.get_super_method_entry(frame_state_insn_idx) else {
+                        let current_cme = local_payload.profile.get_super_method_entry(frame_state_insn_idx);
+                        current_cme.inspect(|&cme| crate::gc::pin_ptr_for_compile(cme));
+                        let Some(current_cme) = current_cme else {
                             self.push_insn_id(block, insn_id);
 
                             // The absence of the super CME could be due to a missing profile, but
@@ -8643,6 +8910,8 @@ impl Function {
 
     /// Run all the optimization passes we have.
     pub fn optimize(&mut self) {
+        #[cfg(debug_assertions)]
+        crate::gc::compile_gc_point();
         let mut passes: Vec<Json> = Vec::new();
         let should_dump = get_option!(dump_hir_iongraph);
 
@@ -10003,6 +10272,15 @@ struct ProfileOracle {
     types: HashMap<InsnId, Vec<(InsnId, TypeDistributionSummary)>>,
 }
 
+/// ProfileOracle copies profiled classes out of the ISEQ payload into Rust heap memory the GC
+/// doesn't scan or update. Keep them alive and unmoved while compiling.
+fn pin_summary(summary: TypeDistributionSummary) -> TypeDistributionSummary {
+    for profiled_type in summary.buckets() {
+        crate::gc::pin_for_compile(profiled_type.gc_ref());
+    }
+    summary
+}
+
 impl ProfileOracle {
     fn new() -> Self {
         Self { types: Default::default() }
@@ -10024,7 +10302,7 @@ impl ProfileOracle {
         // at run-time) so use that to drive iteration.
         for (idx, insn_type_distribution) in operand_types.iter().rev().enumerate() {
             let insn = state.stack_topn(idx).expect("Unexpected stack underflow in profiling");
-            entry.push((insn, TypeDistributionSummary::new(insn_type_distribution)))
+            entry.push((insn, pin_summary(TypeDistributionSummary::new(insn_type_distribution))))
         }
     }
 
@@ -10038,7 +10316,7 @@ impl ProfileOracle {
            return;
         }
         let self_type_distribution = &operand_types[0];
-        entry.push((self_param, TypeDistributionSummary::new(self_type_distribution)))
+        entry.push((self_param, pin_summary(TypeDistributionSummary::new(self_type_distribution))))
     }
 
     /// Append profile entries produced while translating an inlined callee. The callee was added
@@ -10183,7 +10461,8 @@ fn add_iseq_to_hir(
     iseq: *const rb_iseq_t,
     mode: AddIseqMode,
 ) -> Result<AddIseqResult, ParseError> {
-    let payload = get_or_create_iseq_payload(iseq);
+    // Keep the ISEQ alive while the compile reads its payload
+    crate::gc::pin_ptr_for_compile(iseq);
     // An ISEQ that is bound to a cref again may run with another cref than the recorded one
     let cref = ZJITState::get_invariants().iseq_cref(iseq).filter(|_| !unsafe { rb_zjit_iseq_cref_rebound_p(iseq) });
     let mut profiles = ProfileOracle::new();
@@ -10766,6 +11045,7 @@ fn add_iseq_to_hir(
                                 let zjit_module = VALUE(state::ZJIT_MODULE.load(Ordering::Relaxed));
                                 let lookedup_module = rb_const_lookup(rb_cRubyVM, ID!(ZJIT));
                                 if !lookedup_module.is_null() && (*lookedup_module).value == zjit_module {
+                                    crate::gc::pin_for_compile(zjit_module);
                                     fun.insn_types[result] = Type::from_value(zjit_module);
                                 }
                             }
@@ -11512,7 +11792,7 @@ fn add_iseq_to_hir(
 
                     // The profiled block handler distribution. All the specializations below
                     // (IFUNC, inline-ISEQ, and polymorphic ISEQ dispatch) key off this summary.
-                    let block_handler_summary = payload.profile.get_operand_types(exit_state.insn_idx).and_then(|types| {
+                    let block_handler_summary = get_or_create_iseq_payload(iseq).profile.get_operand_types(exit_state.insn_idx).and_then(|types| {
                         if let [block_handler_distribution] = types {
                             Some(TypeDistributionSummary::new(block_handler_distribution))
                         } else {
@@ -11916,7 +12196,7 @@ fn add_iseq_to_hir(
                     let is_splat = flag & 0x01 != 0;
                     // `a, b = nil` is common in Ragel-generated parsers, and the ArrayExact guard
                     // below would always side-exit there, so specialize on a profiled nil.
-                    let profiled_nil = payload.profile.get_operand_types(exit_state.insn_idx).is_some_and(|types| {
+                    let profiled_nil = get_or_create_iseq_payload(iseq).profile.get_operand_types(exit_state.insn_idx).is_some_and(|types| {
                         if let [distribution] = types {
                             let summary = TypeDistributionSummary::new(distribution);
                             summary.is_monomorphic() && summary.bucket(0).is_nil()

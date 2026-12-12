@@ -265,6 +265,9 @@ impl ZJITState {
         // trampolines).
         trace_compile_size(ZJITState::get_code_block(), "startup trampolines", startup_start_pos);
 
+        #[cfg(debug_assertions)]
+        crate::gc::init_compile_gc_stress();
+
         entry_trampoline
     }
 

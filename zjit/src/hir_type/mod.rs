@@ -236,6 +236,15 @@ impl Type {
         self.bits >> SPEC_SHIFT
     }
 
+    /// The Ruby object this type is specialized to (a class or a specific object), if any.
+    /// Compilation uses it to keep that object alive and unmoved while the type is in use.
+    pub fn gc_ref(&self) -> Option<VALUE> {
+        match self.spec() {
+            Specialization::Type(val) | Specialization::TypeExact(val) | Specialization::Object(val) => Some(val),
+            Specialization::Any | Specialization::Int(_) | Specialization::Double(_) | Specialization::Empty => None,
+        }
+    }
+
     /// Reconstruct the Specialization enum from the packed representation.
     pub fn spec(&self) -> Specialization {
         match self.spec_bits() {

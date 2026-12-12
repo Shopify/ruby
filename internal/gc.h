@@ -258,6 +258,8 @@ rb_gc_checking_shareable_ctx(const struct rb_gc_mark_ctx *ctx)
 void rb_gc_ref_update_table_values_only(st_table *tbl);
 
 void rb_gc_initial_stress_set(VALUE flag);
+void rb_gc_stress_set(VALUE flag);
+void rb_gc_verify_compaction_toward_empty(void);
 
 void rb_gc_before_fork(void);
 void rb_gc_after_fork(rb_pid_t pid);

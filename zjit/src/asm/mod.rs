@@ -171,7 +171,11 @@ impl CodeBlock {
         self.dropped_bytes = false;
 
         // Invoke the callback
+        #[cfg(debug_assertions)]
+        crate::gc::set_patching_code(true);
         callback(self);
+        #[cfg(debug_assertions)]
+        crate::gc::set_patching_code(false);
 
         // Build a code range modified by the callback
         let ret = code_ptr..self.get_write_ptr();
