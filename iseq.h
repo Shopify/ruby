@@ -191,6 +191,46 @@ STATIC_ASSERT(iseq_trace_events_fit_in_iseq_events_t, (rb_iseq_events_t)ISEQ_TRA
 
 #define ISEQ_EXECUTABLE_P(iseq) (FL_TEST_RAW(((VALUE)iseq), ISEQ_NOT_LOADED_YET | ISEQ_USE_COMPILE_DATA) == 0)
 
+#if USE_YJIT || USE_ZJIT
+/* set once an EP escape of this iseq has been reported to the enabled JIT */
+#define ISEQ_JIT_EP_ESCAPE_RECORDED IMEMO_FL_USER0
+#endif
+
+#if USE_ZJIT
+/* defineclass or a method definition bound this iseq to a cref; REBOUND when
+ * it happened again, e.g. a class body that runs twice, so it has no single
+ * lexical scope */
+#define ISEQ_CREF_BOUND       IMEMO_FL_USER5
+#define ISEQ_CREF_REBOUND     IMEMO_FL_USER6
+#endif
+
+#if USE_YJIT || USE_ZJIT
+/* NULL until the iseq has been run by the interpreter while a JIT compiles. */
+static inline struct rb_iseq_jit_data *
+rb_iseq_exec_jit_data(const rb_iseq_t *iseq)
+{
+    RUBY_ASSERT(ISEQ_EXECUTABLE_P(iseq));
+    return rbimpl_atomic_ptr_load((void **)&iseq->aux.exec.jit_data, RBIMPL_ATOMIC_RELAXED);
+}
+
+static inline struct rb_iseq_jit_data *
+rb_iseq_jit_data(const rb_iseq_t *iseq)
+{
+    if (!ISEQ_EXECUTABLE_P(iseq)) return NULL;
+    return rb_iseq_exec_jit_data(iseq);
+}
+
+struct rb_iseq_jit_data *rb_iseq_jit_data_alloc(const rb_iseq_t *iseq);
+
+static inline struct rb_iseq_jit_data *
+rb_iseq_jit_data_ensure(const rb_iseq_t *iseq)
+{
+    struct rb_iseq_jit_data *data = rb_iseq_exec_jit_data(iseq);
+    if (RB_LIKELY(data)) return data;
+    return rb_iseq_jit_data_alloc(iseq);
+}
+#endif
+
 struct iseq_compile_data {
     /* GC is needed */
     const VALUE err_info;
@@ -285,7 +325,7 @@ const rb_iseq_t *rb_iseq_ibf_load(VALUE str, VALUE fname, VALUE path);
 const rb_iseq_t *rb_iseq_ibf_load_bytes(const char *cstr, size_t, VALUE, VALUE);
 VALUE rb_iseq_ibf_load_extra_data(VALUE str);
 const rb_iseq_t *rb_iseq_dup_with_independent_caches(const rb_iseq_t *iseq);
-void rb_iseq_init_trace(rb_iseq_t *iseq);
+void rb_iseq_init_exec(rb_iseq_t *iseq);
 int rb_iseq_add_local_tracepoint_recursively(const rb_iseq_t *iseq, rb_iseq_events_t turnon_events, VALUE tpval, unsigned int target_line, bool target_bmethod);
 int rb_iseq_remove_local_tracepoint_recursively(const rb_iseq_t *iseq, VALUE tpval, rb_ractor_t *r);
 const rb_iseq_t *rb_iseq_load_iseq(VALUE fname);

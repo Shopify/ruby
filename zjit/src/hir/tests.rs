@@ -212,10 +212,10 @@ mod snapshot_tests {
           v26:Any = Snapshot FrameState { pc: 0x1008, stack: [v24, v13, v15, v11, v25], locals: [] }
           v28:Any = Snapshot FrameState { pc: 0x1008, stack: [], locals: [] }
           PushInlineFrame :foo, v24 (0x1048), num_args=4
-          v39:Any = Snapshot FrameState { pc: 0x1068, stack: [v13, v15, v11], locals: [a=v13, b=v15, c=v11, ID(0)=v25], caller: v28 }
+          v39:Any = Snapshot FrameState { pc: 0x1070, stack: [v13, v15, v11], locals: [a=v13, b=v15, c=v11, ID(0)=v25], caller: v28 }
           v40:ArrayExact = NewArray v13, v15, v11
           PopInlineFrame
-          v18:Any = Snapshot FrameState { pc: 0x1070, stack: [v40], locals: [] }
+          v18:Any = Snapshot FrameState { pc: 0x1078, stack: [v40], locals: [] }
           CheckInterrupts
           Return v40
         ");
@@ -253,10 +253,10 @@ mod snapshot_tests {
           v24:Any = Snapshot FrameState { pc: 0x1008, stack: [v22, v11, v13, v23], locals: [] }
           v26:Any = Snapshot FrameState { pc: 0x1008, stack: [], locals: [] }
           PushInlineFrame :foo, v22 (0x1048), num_args=3
-          v35:Any = Snapshot FrameState { pc: 0x1068, stack: [v11, v13], locals: [a=v11, b=v13, ID(0)=v23], caller: v26 }
+          v35:Any = Snapshot FrameState { pc: 0x1070, stack: [v11, v13], locals: [a=v11, b=v13, ID(0)=v23], caller: v26 }
           v36:ArrayExact = NewArray v11, v13
           PopInlineFrame
-          v16:Any = Snapshot FrameState { pc: 0x1070, stack: [v36], locals: [] }
+          v16:Any = Snapshot FrameState { pc: 0x1078, stack: [v36], locals: [] }
           CheckInterrupts
           Return v36
         ");
@@ -300,10 +300,10 @@ mod snapshot_tests {
           v36:Any = Snapshot FrameState { pc: 0x1008, stack: [v34, v11, v13, v19, v21, v17, v15, v23, v25, v35], locals: [] }
           v38:Any = Snapshot FrameState { pc: 0x1008, stack: [], locals: [] }
           PushInlineFrame :foo, v34 (0x1048), num_args=9
-          v59:Any = Snapshot FrameState { pc: 0x1068, stack: [v19, v21, v17, v15, v11, v13, v23, v25], locals: [five=v11, six=v13, a=v19, b=v21, c=v17, d=v15, e=v23, f=v25, ID(0)=v35], caller: v38 }
+          v59:Any = Snapshot FrameState { pc: 0x1070, stack: [v19, v21, v17, v15, v11, v13, v23, v25], locals: [five=v11, six=v13, a=v19, b=v21, c=v17, d=v15, e=v23, f=v25, ID(0)=v35], caller: v38 }
           v60:ArrayExact = NewArray v19, v21, v17, v15, v11, v13, v23, v25
           PopInlineFrame
-          v28:Any = Snapshot FrameState { pc: 0x1070, stack: [v60], locals: [] }
+          v28:Any = Snapshot FrameState { pc: 0x1078, stack: [v60], locals: [] }
           CheckInterrupts
           Return v60
         ");
@@ -2447,8 +2447,8 @@ pub(crate) mod hir_build_tests {
           v19:CPtr = LoadSP
           v20:BasicObject = LoadField v19, :block@0x1000
           PatchPoint NoEPEscape(test)
-          PatchPoint StableConstantNames(0x1028, ::RubyVM::ZJIT)
-          v27:ModuleSubclass[RubyVM::ZJIT@0x1030] = Const Value(VALUE(0x1030))
+          PatchPoint StableConstantNames(0x1030, ::RubyVM::ZJIT)
+          v27:ModuleSubclass[RubyVM::ZJIT@0x1038] = Const Value(VALUE(0x1038))
           PatchPoint NoEPEscape(test)
           SideExit DirectiveInduced
         ");
@@ -2490,8 +2490,8 @@ pub(crate) mod hir_build_tests {
           StoreField v22, :a@0x1001, v17
           v25:BasicObject = Send v11, 0x1008, :consume # SendFallbackReason: Uncategorized(send)
           PatchPoint NoEPEscape(test)
-          PatchPoint StableConstantNames(0x1028, ::RubyVM::ZJIT)
-          v32:ModuleSubclass[RubyVM::ZJIT@0x1030] = Const Value(VALUE(0x1030))
+          PatchPoint StableConstantNames(0x1030, ::RubyVM::ZJIT)
+          v32:ModuleSubclass[RubyVM::ZJIT@0x1038] = Const Value(VALUE(0x1038))
           PatchPoint NoEPEscape(test)
           SideExit DirectiveInduced
         ");
@@ -2529,20 +2529,20 @@ pub(crate) mod hir_build_tests {
           v15:BasicObject = Send v9, 0x1008, :consume # SendFallbackReason: Uncategorized(send)
           PatchPoint NoEPEscape(test)
           v24:CPtr = GetEP 0
-          v25:CUInt64 = LoadField v24, :VM_ENV_DATA_INDEX_FLAGS@0x1028
+          v25:CUInt64 = LoadField v24, :VM_ENV_DATA_INDEX_FLAGS@0x1030
           v26:CBool = IsBlockParamModified v25
           CondBranch v26, bb4(), bb5()
         bb4():
-          v28:BasicObject = LoadField v24, :&@0x1029
+          v28:BasicObject = LoadField v24, :&@0x1031
           Jump bb6(v28, v28)
         bb5():
-          v30:CInt64 = LoadField v24, :VM_ENV_DATA_INDEX_SPECVAL@0x102a
+          v30:CInt64 = LoadField v24, :VM_ENV_DATA_INDEX_SPECVAL@0x1032
           v31:CInt64[1] = Const CInt64(1)
           v32:CInt64 = IntAnd v30, v31
           v33:CBool = IsBitEqual v32, v31
           CondBranch v33, bb7(), bb8()
         bb7():
-          v35:ObjectSubclass[BlockParamProxy] = Const Value(VALUE(0x1030))
+          v35:ObjectSubclass[BlockParamProxy] = Const Value(VALUE(0x1038))
           Jump bb6(v35, v10)
         bb8():
           v37:CInt64[0] = Const CInt64(0)
@@ -2558,7 +2558,7 @@ pub(crate) mod hir_build_tests {
           v45:CBool = IsBitEqual v43, v44
           CondBranch v45, bb11(), bb12()
         bb12():
-          v47:CUInt64 = LoadField v30, :RBASIC_FLAGS@0x1028
+          v47:CUInt64 = LoadField v30, :RBASIC_FLAGS@0x1030
           v48:CUInt64[31] = Const CUInt64(31)
           v49:CInt64 = IntAnd v47, v48
           v50:CUInt64[20] = Const CUInt64(20)
@@ -2568,7 +2568,7 @@ pub(crate) mod hir_build_tests {
           v53:BasicObject = SymToProc :&, l0, EP@3
           Jump bb6(v53, v53)
         bb13():
-          v55:BasicObject = LoadField v24, :VM_ENV_DATA_INDEX_SPECVAL@0x102a
+          v55:BasicObject = LoadField v24, :VM_ENV_DATA_INDEX_SPECVAL@0x1032
           Jump bb6(v55, v10)
         bb6(v22:BasicObject, v23:BasicObject):
           v58:BasicObject = Send v9, &block, :consume, v22 # SendFallbackReason: Uncategorized(send)

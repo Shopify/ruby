@@ -15408,7 +15408,7 @@ rb_ibf_load_iseq_complete(rb_iseq_t *iseq)
     ibf_load_iseq_each(load, iseq, offset);
     ISEQ_COMPILE_DATA_CLEAR(iseq);
     FL_UNSET((VALUE)iseq, ISEQ_NOT_LOADED_YET);
-    rb_iseq_init_trace(iseq);
+    rb_iseq_init_exec(iseq);
     load->iseq = prev_src_iseq;
 }
 

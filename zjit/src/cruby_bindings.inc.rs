@@ -1306,6 +1306,7 @@ pub struct rb_iseq_struct {
     pub flags: VALUE,
     pub body: *mut rb_iseq_constant_body,
     pub aux: rb_iseq_struct__bindgen_ty_1,
+    pub jit_entry: rb_jit_func_t,
 }
 #[repr(C)]
 pub struct rb_iseq_struct__bindgen_ty_1 {
@@ -1324,6 +1325,13 @@ pub struct rb_iseq_struct__bindgen_ty_1__bindgen_ty_1 {
 pub struct rb_iseq_struct__bindgen_ty_1__bindgen_ty_2 {
     pub local_hooks_cnt: ::std::os::raw::c_uint,
     pub global_trace_events: rb_iseq_events_t,
+    pub jit_data: *mut rb_iseq_jit_data,
+}
+#[repr(C)]
+#[repr(align(8))]
+#[derive(Debug, Copy, Clone)]
+pub struct rb_iseq_jit_data {
+    pub _bindgen_opaque_blob: [u64; 4usize],
 }
 #[repr(C)]
 pub struct rb_captured_block {
