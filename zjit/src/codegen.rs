@@ -277,8 +277,11 @@ fn gen_iseq_entry_point(cb: &mut CodeBlock, iseq: IseqPtr, jit_exception: bool) 
 /// Returns whether `version` was invalidated by this call.
 pub fn invalidate_iseq_version(cb: &mut CodeBlock, iseq: IseqPtr, version: &mut IseqVersionRef) -> bool {
     let payload = get_or_create_iseq_payload(iseq);
+    // Once the code region is full, a new version can't be compiled, so keep this one as at the
+    // version limit: its patch points exit, but its other paths and callers keep running JIT code.
     if !unsafe { version.as_ref() }.is_invalidated()
         && payload.versions.len() < max_iseq_versions()
+        && !cb.has_dropped_bytes()
     {
         unsafe { version.as_mut() }.status = IseqStatus::Invalidated;
         unsafe { rb_iseq_reset_jit_func(iseq) };

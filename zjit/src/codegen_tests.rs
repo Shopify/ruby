@@ -10573,6 +10573,37 @@ fn test_max_iseq_versions() {
 }
 
 #[test]
+fn test_keep_version_invalidated_after_code_region_is_full() {
+    set_exec_mem_bytes(1024 * 1024);
+    set_inline_threshold(0);
+    set_call_threshold(2);
+    eval(r#"
+        TEST = 1
+        def test = TEST
+        test; test
+
+        body = (0...100).map { |k| "u#{k} = #{k} + n" }.join("\n")
+        i = 0
+        loop do
+          compiled = RubyVM::ZJIT.stats[:compiled_iseq_count]
+          eval "def big#{i}(n)\n#{body}\nu99\nend"
+          3.times { send(:"big#{i}", 1) }
+          i += 1
+          break if RubyVM::ZJIT.stats[:compiled_iseq_count] == compiled || i == 5000
+        end
+
+        Object.send(:remove_const, :TEST)
+        TEST = 2
+    "#);
+    assert!(crate::state::ZJITState::get_code_block().has_dropped_bytes());
+
+    let payload = get_or_create_iseq_payload(get_method_iseq("self", "test"));
+    assert_eq!(payload.versions.len(), 1);
+    assert!(matches!(unsafe { payload.versions.last().unwrap().as_ref() }.status, IseqStatus::Compiled(_)));
+    assert_snapshot!(inspect("[test, test]"), @"[2, 2]");
+}
+
+#[test]
 fn test_optional_arguments_side_exit() {
     assert_snapshot!(inspect("
         def test(a = (def foo = nil)) = a
