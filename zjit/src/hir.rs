@@ -2729,9 +2729,6 @@ pub struct Block {
     pub insn_idx: u32,
     params: Vec<InsnId>,
     insns: Vec<InsnId>,
-    /// The return block of an inlined method frame that a `return` inlined later may jump to.
-    /// Optimizations must not merge it into its predecessor or narrow its params.
-    pinned: bool,
 }
 
 impl Block {
@@ -3122,9 +3119,6 @@ pub struct Function {
     /// not count Snapshot, PatchPoint, etc.
     /// Currently updated by `infer_types` as a heuristic but that is not a guarantee.
     num_instructions: usize,
-    /// Pinned return blocks of inlined method frames, keyed by the caller Snapshot that
-    /// FrameStates in the frame point to. See inlined_block_throw_targets.
-    pinned_return_blocks: HashMap<InsnId, BlockId>,
 }
 
 /// The kind of a value an ISEQ returns
@@ -3397,7 +3391,6 @@ impl Function {
             param_types: vec![],
             profiles: None,
             num_instructions: 0,
-            pinned_return_blocks: HashMap::new(),
         }
     }
 
@@ -4161,14 +4154,6 @@ impl Function {
 
         // Fill entry parameter types
         self.copy_param_types();
-
-        // Pinned blocks may get incoming edges with any value later. Don't let optimizations
-        // specialize code on the values of their existing incoming edges.
-        for block in self.blocks.iter().filter(|block| block.pinned) {
-            for &param in &block.params {
-                self.insn_types[param] = types::BasicObject;
-            }
-        }
 
         // Assign `new_type` to `insn` if it differs from the recorded type.
         // Returns `true` if a write actually happened, `false` if the type
@@ -5217,7 +5202,13 @@ impl Function {
     /// Also try and inline constant caches, specialize object allocations, and more.
     fn type_specialize(&mut self) {
         let send_counters = std::mem::take(&mut self.send_counters);
-        for block in self.reverse_post_order() {
+        self.type_specialize_blocks(self.reverse_post_order(), &send_counters);
+        crate::stats::trace_compile_phase("infer_types", || self.infer_types());
+    }
+
+    /// Specialize the instructions in `blocks`. See [`Function::type_specialize`].
+    fn type_specialize_blocks(&mut self, blocks: Vec<BlockId>, send_counters: &HashMap<InsnId, InsnId>) {
+        for block in blocks {
             let old_insns = std::mem::take(&mut self.blocks[block].insns);
             assert!(self.blocks[block].insns.is_empty());
             for insn_id in old_insns {
@@ -6178,7 +6169,6 @@ impl Function {
                 }
             }
         }
-        crate::stats::trace_compile_phase("infer_types", || self.infer_types());
     }
 
     /// Check whether a callee ISEQ can be inlined.
@@ -6299,13 +6289,15 @@ impl Function {
         // The callee body blocks emitted by add_iseq_to_hir are deliberately
         // NOT enqueued: any Sends they contain are next-level work that only becomes
         // inlinable after a later type_specialize pass promotes them to SendDirect.
-        // The exception is a callee with a literal block that may throw, whose `yield`s
-        // inline the block in this pass. See inlined_block_throw_targets.
+        // The exceptions are a callee with a literal block that may throw, whose `yield`s inline the
+        // block in this pass, and one whose literal block may `return`. See inlined_block_throw_targets.
         let mut worklist: VecDeque<BlockId> = self.reverse_post_order().into_iter().collect();
 
         // Method frames inlined in this pass with a literal block that may throw, keyed by the
         // caller Snapshot that FrameStates in the frame point to. See inlined_block_throw_targets.
         let mut yielders: HashMap<InsnId, InlinedYielder> = HashMap::new();
+        // Return blocks of method frames inlined in this pass whose literal block may `return`, keyed the same way
+        let mut return_blocks: HashMap<InsnId, BlockId> = HashMap::new();
 
         while let Some(block) = worklist.pop_front() {
             // Walk this block looking for an inlinable SendDirect. Under the
@@ -6348,7 +6340,7 @@ impl Function {
                 // For an inlined block, find where its `break` and non-local `return` can go.
                 let throw_targets = match inline_call {
                     InlineCall::Send { .. } => None,
-                    InlineCall::InvokeBlock { .. } => self.inlined_block_throw_targets(&yielders, InlineFramePop { iseq, argc: args_len, state }),
+                    InlineCall::InvokeBlock { .. } => self.inlined_block_throw_targets(&yielders, &return_blocks, InlineFramePop { iseq, argc: args_len, state }),
                 };
 
                 // Apply the cheap optimization heuristics (size, budget, denylist)
@@ -6452,11 +6444,9 @@ impl Function {
                     let pop = InlineFramePop { iseq, argc: args_len, state };
                     yielders.insert(post_send_caller, InlinedYielder { blockiseq, return_block: continuation, pop });
                 }
-                // A non-local `return` from a literal block in the callee may jump to
-                // `continuation` once the block is inlined in a later pass.
-                if matches!(inline_call, InlineCall::Send { .. }) && iseq_has_literal_block_with_return(iseq) {
-                    self.blocks[continuation].pinned = true;
-                    self.pinned_return_blocks.insert(post_send_caller, continuation);
+                let has_returning_block = matches!(inline_call, InlineCall::Send { .. }) && iseq_has_literal_block_with_return(iseq);
+                if has_returning_block {
+                    return_blocks.insert(post_send_caller, continuation);
                 }
 
                 let args = match send.insn(self) {
@@ -6600,8 +6590,14 @@ impl Function {
                 // The callee's `yield`s to a literal block are InvokeBlockIseqDirect already.
                 // If the block may throw, inline it in this pass, while the frames that its
                 // `break` or non-local `return` unwinds are known.
-                if throwing_blockiseq.is_some() {
-                    worklist.extend((pre_blocks_len..self.blocks.len()).map(BlockId::from).filter(|&b| b != continuation));
+                let callee_blocks: Vec<BlockId> = (pre_blocks_len..self.blocks.len()).map(BlockId::from).filter(|&b| b != continuation).collect();
+                if has_returning_block {
+                    // Specialize the call that takes the literal block now, so that the block's `return` can jump
+                    // to `continuation` before any pass optimizes it for its current predecessors.
+                    self.type_specialize_blocks(callee_blocks.clone(), &HashMap::new());
+                }
+                if throwing_blockiseq.is_some() || has_returning_block {
+                    worklist.extend(callee_blocks);
                 }
 
                 // Done with this block: the rest of it is in `continuation`.
@@ -6627,7 +6623,7 @@ impl Function {
     ///
     /// Like vm_throw_start() and vm_exec_handle_exception(), a `return` pops the first two frames and
     /// returns from the local frame. This gives up when popping a frame would run an ensure clause.
-    fn inlined_block_throw_targets(&self, yielders: &HashMap<InsnId, InlinedYielder>, block_pop: InlineFramePop) -> Option<InlinedBlockThrowTargets> {
+    fn inlined_block_throw_targets(&self, yielders: &HashMap<InsnId, InlinedYielder>, return_blocks: &HashMap<InsnId, BlockId>, block_pop: InlineFramePop) -> Option<InlinedBlockThrowTargets> {
         // The `yield` must be in the method frame. If it were in a block in the method,
         // the caller of `yield_state` would be the caller Snapshot of the block's frame.
         let yield_state = self.frame_state_ref(block_pop.state);
@@ -6649,11 +6645,7 @@ impl Function {
             || unsafe { rb_zjit_iseq_ensure_covers_p(parent_state.iseq, call_epc) } {
             None
         } else if let Some(parent_caller) = parent_state.caller() {
-            // Jump to the parent frame's pinned return block. Skip it if it's unreachable, since DCE
-            // may have removed the values it uses.
-            self.pinned_return_blocks.get(&parent_caller).copied()
-                .filter(|&block| self.reverse_post_order().contains(&block))
-                .map(InlinedReturnTarget::Jump)
+            return_blocks.get(&parent_caller).copied().map(InlinedReturnTarget::Jump)
         } else {
             Some(InlinedReturnTarget::Return)
         };
@@ -7158,10 +7150,9 @@ impl Function {
             .collect();
 
         // We only need to update blocks that have params. (Blocks without params cannot be improved)
-        // Pinned blocks may get more incoming edges later, so their params are not trivial.
         let blocks_receiving_params: Vec<BlockId> = blocks.iter().copied()
             .filter(|&block_id|
-                self.blocks[block_id].params().len() != 0 && !self.blocks[block_id].pinned)
+                self.blocks[block_id].params().len() != 0)
             .collect();
 
         // Create a vec to represent trivial indices
@@ -7356,13 +7347,7 @@ impl Function {
         let mut rewrite_maps: Vec<Option<HashMap<InsnId, InsnId>>> = vec![None; self.blocks.len()];
         let dominators = Dominators::new(self);
         for &block in dominators.cfi.reverse_post_order() {
-            // A pinned block may get an incoming edge later that its dominators don't dominate, so
-            // don't rewrite its operands to values that only they define.
-            let mut rewrite_map = if self.blocks[block].pinned {
-                HashMap::new()
-            } else {
-                rewrite_maps[dominators.idom(block)].clone().unwrap_or_else(|| HashMap::new())
-            };
+            let mut rewrite_map = rewrite_maps[dominators.idom(block)].clone().unwrap_or_else(|| HashMap::new());
             for i in 0..self.blocks[block].insns.len() {
                 let insn_id = self.blocks[block].insns[i];
                 let canonical_id = self.union_find.borrow().find_const(insn_id);
@@ -7922,10 +7907,6 @@ impl Function {
     fn absorb_dst_block(&mut self, num_in_edges: &[u32], block: BlockId) -> bool {
         let Some(&terminator_id) = self.blocks[block].insns.last()
             else { return false };
-        if matches!(self.find_ref(terminator_id), Insn::Jump(edge) if self.blocks[edge.target].pinned) {
-            // The block may get more incoming edges later
-            return false;
-        }
         let &mut Insn::Jump(ref mut edge) = self.resolve(terminator_id).insn_mut(self)
             else { return false };
         if edge.target == block {
@@ -10979,7 +10960,7 @@ fn add_iseq_to_hir(
                             }
                             (RUBY_TAG_RETURN, _, Some(return_target)) if can_unwind => {
                                 // Pop the block frame and the yielder frame, then return from the block's local
-                                // frame: an inlined one jumps to its pinned return block with the value.
+                                // frame: an inlined one jumps to its return block with the value.
                                 incr_counter!(inline_throw_count);
                                 fun.push_insn(block, targets.block_pop.insn()); // PopInlineFrame
                                 fun.push_insn(block, targets.yielder_pop.insn()); // PopInlineFrame

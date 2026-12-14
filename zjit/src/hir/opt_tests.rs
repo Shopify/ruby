@@ -30893,7 +30893,7 @@ mod hir_opt_tests {
     }
 
     #[test]
-    fn test_inline_block_return_stays_throw_when_local_return_block_is_unreachable() {
+    fn test_inline_block_return_jumps_to_otherwise_unreachable_return_block() {
         // `@a` has no profile, so find() side-exits before its return block
         eval(r"
             def yielder = yield
@@ -30932,11 +30932,22 @@ mod hir_opt_tests {
           v73:CInt64 = LoadField v72, :VM_ENV_DATA_INDEX_SPECVAL@0x10d0
           v74:CInt64[-4] = Const CInt64(-4)
           v75:CInt64 = IntAnd v73, v74
-          v95:BasicObject = LoadField v75, :captured_self@0x10d1
-          PushInlineFrame <block>, v95 (0x10b0), captured=v75, num_args=0
+          v97:BasicObject = LoadField v75, :captured_self@0x10d1
+          PushInlineFrame <block>, v97 (0x10b0), captured=v75, num_args=0
           v91:CPtr = GetEP 1
           v92:BasicObject = LoadField v91, :x@0x10d2
-          Throw TAG_RETURN, v92
+          PopInlineFrame
+          PopInlineFrame
+          PopInlineFrame
+          PatchPoint NoEPEscape(test)
+          v25:CShape = LoadField v40, :shape_id@0x10d3
+          v26:CShape[0x10d4] = GuardBitEquals v25, CShape(0x10d4) recompile
+          StoreField v40, :@a@0x10d5, v10
+          WriteBarrier v40, v10
+          v29:CShape[0x10d6] = Const CShape(0x10d6)
+          StoreField v40, :shape_id@0x10d3, v29
+          CheckInterrupts
+          Return v10
         ");
     }
 }
