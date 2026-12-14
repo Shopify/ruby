@@ -88,6 +88,15 @@ pub struct Options {
     /// Number of recompile exits before invalidating the current version. See `exit_recompile`.
     pub num_exits_until_invalidate: NumExits,
 
+    /// Stop exit-driven recompiles once this percentage of the exec memory is used
+    pub recompile_limit: usize,
+
+    /// Scale the recompile exits by limit / (limit - used bytes)
+    pub recompile_pressure: bool,
+
+    /// Multiply the recompile exits by this for each further version of an ISEQ
+    pub recompile_backoff: NumExits,
+
     /// Enable ZJIT statistics
     pub stats: bool,
 
@@ -214,6 +223,9 @@ impl Default for Options {
             mem_bytes: 128 * 1024 * 1024,
             num_profiles: DEFAULT_NUM_PROFILES,
             num_exits_until_invalidate: DEFAULT_NUM_EXITS_UNTIL_INVALIDATE,
+            recompile_limit: 100,
+            recompile_pressure: false,
+            recompile_backoff: 1,
             stats: false,
             print_stats: false,
             print_stats_file: None,
@@ -467,6 +479,18 @@ fn parse_option(str_ptr: *const std::os::raw::c_char) -> Option<()> {
         ("num-exits-until-invalidate", _) => match opt_val.parse() {
             Ok(n) => options.num_exits_until_invalidate = n,
             Err(_) => return None,
+        },
+
+        ("recompile-limit", _) => match opt_val.parse() {
+            Ok(n) if n <= 100 => options.recompile_limit = n,
+            _ => return None,
+        },
+
+        ("recompile-pressure", "") => options.recompile_pressure = true,
+
+        ("recompile-backoff", _) => match opt_val.parse() {
+            Ok(n) if n >= 1 => options.recompile_backoff = n,
+            _ => return None,
         },
 
         ("max-versions", _) => match opt_val.parse() {

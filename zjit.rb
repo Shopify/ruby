@@ -199,6 +199,7 @@ class << RubyVM::ZJIT
       :invalidation_count,
       :method_invalidation_count,
       :constant_invalidation_count,
+      :exit_invalidation_count,
       :constant_invalidation_kept,
       :iseq_cref_rebound_count,
 

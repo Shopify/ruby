@@ -29,14 +29,39 @@ use crate::backend::lir::{self, Assembler, CArgLocation, C_ARG_OPNDS, C_RET_OPND
 use crate::hir::{self, iseq_to_hir, BlockId, Invariant, RangeType, SideExitReason::{self, *}, SpecialBackrefSymbol, SpecialObjectType};
 use crate::hir::{BlockHandler, CCallVariadicData, CCallWithFrameData, CondBranchHasTypeData, Const, FieldName, FrameState, Function, Insn, InsnId, Recompile, SendDirectData, SendFallbackReason, qualified_method_name};
 use crate::hir_type::{types, Type};
-use crate::options::{get_option, InlineDepth, DEFAULT_MAX_VERSIONS};
-use crate::cast::IntoUsize;
+use crate::options::{get_option, InlineDepth, NumExits, DEFAULT_MAX_VERSIONS};
+use crate::cast::{IntoU64, IntoUsize};
 
 /// Maximum number of compiled versions per ISEQ.
 /// Configurable via --zjit-max-versions.
 pub fn max_iseq_versions() -> usize {
     unsafe { crate::options::OPTIONS.as_ref() }
         .map_or(DEFAULT_MAX_VERSIONS, |opts| opts.max_versions)
+}
+
+/// Bytes of exec memory after which exit-driven recompiles stop. See --zjit-recompile-limit.
+fn recompile_limit_bytes(cb: &CodeBlock) -> usize {
+    cb.virtual_region_size() / 100 * get_option!(recompile_limit)
+}
+
+/// Whether exit-driven recompiles have stopped because the code region is filling up.
+fn recompile_limit_reached(cb: &CodeBlock) -> bool {
+    get_option!(recompile_limit) < 100 && cb.get_write_pos() >= recompile_limit_bytes(cb)
+}
+
+/// Recompile exits a new version needs before it is invalidated, given the number of earlier versions.
+fn num_exits_until_invalidate(cb: &CodeBlock, num_versions: usize) -> NumExits {
+    let mut exits = u64::from(get_option!(num_exits_until_invalidate));
+    let backoff = u64::from(get_option!(recompile_backoff));
+    for _ in 0..num_versions {
+        exits = exits.saturating_mul(backoff);
+    }
+    if get_option!(recompile_pressure) {
+        let limit = recompile_limit_bytes(cb);
+        let room = limit.saturating_sub(cb.get_write_pos());
+        exits = if room == 0 { u64::MAX } else { exits.saturating_mul(limit.as_u64()) / room.as_u64() };
+    }
+    NumExits::try_from(exits).unwrap_or(NumExits::MAX)
 }
 
 /// Sentinel program counter stored in C frames when runtime checks are enabled.
@@ -386,7 +411,7 @@ fn gen_iseq(cb: &mut CodeBlock, iseq: IseqPtr, function: Option<&Function>) -> R
             unsafe { version.as_mut() }.status = IseqStatus::Compiled(code_ptrs.clone());
             incr_counter!(compiled_iseq_count);
             // Give the new version a fresh budget of recompile exits. See exit_recompile().
-            payload.num_exits_until_invalidate = get_option!(num_exits_until_invalidate);
+            payload.num_exits_until_invalidate = num_exits_until_invalidate(cb, payload.versions.len());
             trace_compile_size_with(cb, || iseq_get_location(iseq, 0), start_pos);
         }
         Err(err) => {
@@ -4046,7 +4071,8 @@ c_callable! {
             let already_done = payload.versions.last()
                 .map_or(false, |v| unsafe { v.as_ref() }.is_invalidated())
                 || payload.versions.len() >= max_iseq_versions()
-                || ZJITState::get_code_block().has_dropped_bytes();
+                || ZJITState::get_code_block().has_dropped_bytes()
+                || recompile_limit_reached(ZJITState::get_code_block());
             if already_done {
                 return;
             }
@@ -4063,7 +4089,9 @@ c_callable! {
             let payload = get_or_create_iseq_payload(compiled_iseq);
             if let Some(version) = payload.versions.last_mut() {
                 let cb = ZJITState::get_code_block();
-                invalidate_iseq_version(cb, compiled_iseq, version);
+                if invalidate_iseq_version(cb, compiled_iseq, version) {
+                    incr_counter!(exit_invalidation_count);
+                }
                 cb.mark_all_executable();
             }
         });

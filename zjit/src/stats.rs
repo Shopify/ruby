@@ -169,6 +169,8 @@ make_counters! {
         invalidation_count,
         method_invalidation_count,
         constant_invalidation_count,
+        // ISEQ versions invalidated by recompile exits
+        exit_invalidation_count,
         // Patch points for folded constant paths that survived a change to one of their constants
         constant_invalidation_kept,
         // ISEQs bound to a second cref, e.g. a class body or a method definition that runs twice
