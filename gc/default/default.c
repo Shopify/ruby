@@ -173,7 +173,7 @@ rb_hrtime_sub(rb_hrtime_t a, rb_hrtime_t b)
 #endif
 
 #ifndef GC_HEAP_INIT_BYTES
-#define GC_HEAP_INIT_BYTES (2560 * 1024)
+#define GC_HEAP_INIT_BYTES (1024 * 1024)
 #endif
 #ifndef GC_HEAP_FREE_SLOTS
 #define GC_HEAP_FREE_SLOTS  4096
