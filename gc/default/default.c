@@ -3167,7 +3167,10 @@ heap_prepare(rb_objspace_t *objspace, rb_heap_t *heap)
 
     if (heap->total_slots < objspace_heap_init_bytes(objspace) / heap->slot_size &&
             heap->sweeping_page == NULL) {
-        heap_page_allocate_and_initialize_force(objspace, heap);
+        gc_continue(objspace, heap);
+        if (heap->free_pages == NULL) {
+            heap_page_allocate_and_initialize_force(objspace, heap);
+        }
         GC_ASSERT(heap->free_pages != NULL);
         return;
     }
