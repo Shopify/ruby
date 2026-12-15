@@ -2241,6 +2241,7 @@ unsafe extern "C" {
     pub fn rb_ary_cat(ary: VALUE, train: *const VALUE, len: rb_len_t) -> VALUE;
     pub fn rb_ary_push(ary: VALUE, elem: VALUE) -> VALUE;
     pub fn rb_ary_pop(ary: VALUE) -> VALUE;
+    pub fn rb_ary_shift(ary: VALUE) -> VALUE;
     pub fn rb_ary_entry(ary: VALUE, off: rb_len_t) -> VALUE;
     pub fn rb_ary_clear(ary: VALUE) -> VALUE;
     pub fn rb_ary_concat(lhs: VALUE, rhs: VALUE) -> VALUE;
@@ -2522,6 +2523,11 @@ unsafe extern "C" {
     pub fn rb_int_to_s(argc: ::std::os::raw::c_int, argv: *mut VALUE, x: VALUE) -> VALUE;
     pub fn rb_fix_to_s(x: VALUE) -> VALUE;
     pub fn rb_mod_to_s(klass: VALUE) -> VALUE;
+    pub fn rb_zjit_str_start_with(str_: VALUE, prefix: VALUE) -> VALUE;
+    pub fn rb_zjit_str_end_with(str_: VALUE, suffix: VALUE) -> VALUE;
+    pub fn rb_zjit_sym_start_with(sym: VALUE, prefix: VALUE) -> VALUE;
+    pub fn rb_zjit_sym_end_with(sym: VALUE, suffix: VALUE) -> VALUE;
+    pub fn rb_zjit_str_include(str_: VALUE, substr: VALUE) -> VALUE;
     pub fn rb_iseq_encoded_size(iseq: *const rb_iseq_t) -> ::std::os::raw::c_uint;
     pub fn rb_iseq_pc_at_idx(iseq: *const rb_iseq_t, insn_idx: u32) -> *mut VALUE;
     pub fn rb_iseq_opcode_at_pc(iseq: *const rb_iseq_t, pc: *const VALUE) -> ::std::os::raw::c_int;

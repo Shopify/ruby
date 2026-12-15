@@ -674,6 +674,58 @@ VALUE rb_int_to_s(int argc, VALUE *argv, VALUE x);
 VALUE rb_fix_to_s(VALUE x);
 VALUE rb_mod_to_s(VALUE klass);
 
+// Leaf String#start_with?(prefix) for a String prefix. Returns INT2FIX(0) if encodings are
+// incompatible so JIT code can side-exit and raise Encoding::CompatibilityError.
+VALUE
+rb_zjit_str_start_with(VALUE str, VALUE prefix)
+{
+    rb_encoding *enc = rb_enc_compatible(str, prefix);
+    if (UNLIKELY(!enc)) return INT2FIX(0);
+    long tlen = RSTRING_LEN(prefix);
+    if (tlen == 0) return Qtrue;
+    long slen = RSTRING_LEN(str);
+    if (slen < tlen) return Qfalse;
+    const char *p = RSTRING_PTR(str);
+    if (memcmp(p, RSTRING_PTR(prefix), tlen) != 0) return Qfalse;
+    return RBOOL(at_char_right_boundary(p, p + tlen, p + slen, enc));
+}
+
+// Leaf String#end_with?(suffix) for a String suffix. Returns INT2FIX(0) on incompatible encodings.
+VALUE
+rb_zjit_str_end_with(VALUE str, VALUE suffix)
+{
+    rb_encoding *enc = rb_enc_compatible(str, suffix);
+    if (UNLIKELY(!enc)) return INT2FIX(0);
+    long tlen = RSTRING_LEN(suffix);
+    if (tlen == 0) return Qtrue;
+    long slen = RSTRING_LEN(str);
+    if (slen < tlen) return Qfalse;
+    const char *p = RSTRING_PTR(str);
+    const char *e = p + slen;
+    const char *s = e - tlen;
+    if (memcmp(s, RSTRING_PTR(suffix), tlen) != 0) return Qfalse;
+    return RBOOL(at_char_boundary(p, s, e, enc));
+}
+
+VALUE
+rb_zjit_sym_start_with(VALUE sym, VALUE prefix)
+{
+    return rb_zjit_str_start_with(rb_sym2str(sym), prefix);
+}
+
+VALUE
+rb_zjit_sym_end_with(VALUE sym, VALUE suffix)
+{
+    return rb_zjit_str_end_with(rb_sym2str(sym), suffix);
+}
+
+VALUE
+rb_zjit_str_include(VALUE str, VALUE substr)
+{
+    if (UNLIKELY(!rb_enc_compatible(str, substr))) return INT2FIX(0);
+    return rb_str_include(str, substr);
+}
+
 // Primitives used by zjit.rb. Don't put other functions below, which wouldn't use them.
 VALUE rb_zjit_enable(rb_execution_context_t *ec, VALUE self);
 VALUE rb_zjit_assert_compiles(rb_execution_context_t *ec, VALUE self);

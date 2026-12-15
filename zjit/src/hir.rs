@@ -1184,6 +1184,7 @@ pub enum Insn {
     // more. It can raise, it fires a write barrier, and it can allocate.
     ArrayStore { array: InsnId, index: InsnId, val: InsnId, state: InsnId },
     ArrayPop { array: InsnId, state: InsnId },
+    ArrayShift { array: InsnId, state: InsnId },
     /// Return the length of the array as a C `long` ([`types::CInt64`])
     ArrayLength { array: InsnId },
     /// Adjust potentially-negative index by the given length, returning the adjusted index. If
@@ -1751,7 +1752,8 @@ macro_rules! for_each_operand_impl {
                 $visit_one!(*val);
                 $visit_one!(*state);
             }
-            Insn::ArrayPop { array, state } => {
+            Insn::ArrayPop { array, state }
+            | Insn::ArrayShift { array, state } => {
                 $visit_one!(*array);
                 $visit_one!(*state);
             }
@@ -2016,6 +2018,7 @@ impl Insn {
             Insn::ArrayArefChecked { ..  } => Effect::read_write(abstract_heaps::Memory, abstract_heaps::Empty),
             Insn::ArrayStore { .. } => effects::Any,
             Insn::ArrayPop { ..  } => effects::Any,
+            Insn::ArrayShift { .. } => effects::Any,
             Insn::ArrayLength { .. } => Effect::write(abstract_heaps::Empty),
             Insn::AdjustBounds { .. } => effects::Empty,
             Insn::HashAref { .. } => effects::Any,
@@ -2329,6 +2332,9 @@ impl<'a> std::fmt::Display for InsnPrinter<'a> {
             }
             Insn::ArrayPop { array, .. } => {
                 write!(f, "ArrayPop {array}")
+            }
+            Insn::ArrayShift { array, .. } => {
+                write!(f, "ArrayShift {array}")
             }
             Insn::ArrayLength { array } => {
                 write!(f, "ArrayLength {array}")
@@ -4098,6 +4104,7 @@ impl Function {
             Insn::ArrayAref { .. } => types::BasicObject,
             Insn::ArrayArefChecked { .. } => types::BasicObject,
             Insn::ArrayPop { .. } => types::BasicObject,
+            Insn::ArrayShift { .. } => types::BasicObject,
             Insn::ArrayLength { .. } => types::CInt64,
             Insn::AdjustBounds { .. } => types::CInt64,
             Insn::HashAref { .. } => types::BasicObject,
@@ -9505,6 +9512,7 @@ impl Function {
             }
             Insn::ArrayPush { array, .. }
             | Insn::ArrayPop { array, .. }
+            | Insn::ArrayShift { array, .. }
             | Insn::ArrayLength { array, .. } => {
                 self.assert_subtype(insn_id, array, types::Array)
             }

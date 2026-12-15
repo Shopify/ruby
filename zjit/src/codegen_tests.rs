@@ -3473,6 +3473,36 @@ fn test_megamorphic_send_dispatch() {
 }
 
 #[test]
+fn test_string_queries_and_array_shift_without_frame() {
+    assert_snapshot!(inspect(r#"
+        def sw(s, p) = s.start_with?(p)
+        def ew(s, p) = s.end_with?(p)
+        def inc(s, p) = s.include?(p)
+        def sym_sw(s, p) = s.start_with?(p)
+        def sym_ew(s, p) = s.end_with?(p)
+        def sh(a) = a.shift
+        3.times do
+          sw("hello", "he"); ew("hello", "lo"); inc("hello", "ell")
+          sym_sw(:hello_world, "hello"); sym_ew(:hello_world, "world")
+          sh([1, 2])
+        end
+        bin = "\xFF".b
+        [
+          sw("hello", "he"), sw("hello", "hi"), sw("hello", ""), sw("あいう", "あ"),
+          ew("hello", "lo"), ew("hello", "hi"), ew("hello", ""), ew("あいう", "う"),
+          inc("hello", "ell"), inc("hello", "xyz"), inc("hello", ""),
+          sym_sw(:hello_world, "hello"), sym_sw(:hello_world, "bye"),
+          sym_ew(:hello_world, "world"), sym_ew(:hello_world, "bye"),
+          (sw("あ", bin) rescue $!.class),
+          (ew("あ", bin) rescue $!.class),
+          (inc("あ", bin) rescue $!.class),
+          (sym_ew(:あ, bin) rescue $!.class),
+          sh([10, 20]), sh([]), (sh([1].freeze) rescue $!.class),
+        ]
+    "#), @"[true, false, true, true, true, false, true, true, true, false, true, true, false, true, false, Encoding::CompatibilityError, Encoding::CompatibilityError, Encoding::CompatibilityError, Encoding::CompatibilityError, 10, nil, FrozenError]");
+}
+
+#[test]
 fn test_send_symbol_block_arg() {
     assert_snapshot!(inspect("
         def test = [1, 2].map(&:to_s)

@@ -240,7 +240,12 @@ pub fn init() -> Annotations {
     annotate!(rb_cString, "<<", inline_string_append);
     annotate!(rb_cString, "==", inline_string_eq);
     annotate!(rb_cString, "match?", inline_string_match_p);
+    annotate!(rb_cString, "start_with?", inline_string_start_with);
+    annotate!(rb_cString, "end_with?", inline_string_end_with);
+    annotate!(rb_cString, "include?", inline_string_include);
     annotate!(rb_cString, "%", types::StringExact);
+    annotate!(rb_cSymbol, "start_with?", inline_symbol_start_with);
+    annotate!(rb_cSymbol, "end_with?", inline_symbol_end_with);
     annotate!(rb_cIOBuffer, "get_value", inline_io_buffer_get_value, types::Integer.union(types::Float));
     // Not elidable; has a side effect of setting the encoding if ENC_CODERANGE_UNKNOWN.
     annotate!(rb_cModule, "name", types::StringExact.union(types::NilClass), no_gc, leaf, elidable);
@@ -254,6 +259,7 @@ pub fn init() -> Annotations {
     annotate!(rb_cArray, "<<", inline_array_push);
     annotate!(rb_cArray, "push", inline_array_push);
     annotate!(rb_cArray, "pop", inline_array_pop);
+    annotate!(rb_cArray, "shift", inline_array_shift);
     annotate!(rb_cArray, "==", inline_array_eq);
     annotate!(rb_cHash, "[]", inline_hash_aref);
     annotate!(rb_cHash, "[]=", inline_hash_aset);
@@ -523,6 +529,71 @@ fn inline_array_pop(fun: &mut hir::Function, block: hir::BlockId, recv: hir::Ins
     fun.guard_not_frozen(block, recv, state);
     fun.guard_not_shared(block, recv, state);
     Some(fun.push_insn(block, hir::Insn::ArrayPop { array: recv, state }))
+}
+
+fn inline_array_shift(fun: &mut hir::Function, block: hir::BlockId, recv: hir::InsnId, args: &[hir::InsnId], state: hir::InsnId) -> Option<hir::InsnId> {
+    let &[] = args else { return None; };
+    if !fun.likely_a(recv, types::Array, state) { return None; }
+    let recv = fun.coerce_to(block, recv, types::Array, state);
+    fun.guard_not_frozen(block, recv, state);
+    Some(fun.push_insn(block, hir::Insn::ArrayShift { array: recv, state }))
+}
+
+fn inline_str_or_sym_query(
+    fun: &mut hir::Function,
+    block: hir::BlockId,
+    recv: hir::InsnId,
+    args: &[hir::InsnId],
+    state: hir::InsnId,
+    recv_type: Type,
+    owner: VALUE,
+    cfunc: *const u8,
+    name: ID,
+) -> Option<hir::InsnId> {
+    let &[arg] = args else { return None; };
+    if !fun.likely_a(recv, recv_type, state) || !fun.likely_a(arg, types::String, state) {
+        return None;
+    }
+    let recv = fun.coerce_to(block, recv, recv_type, state);
+    let arg = fun.coerce_to(block, arg, types::String, state);
+    let res = fun.push_insn(block, hir::Insn::CCall {
+        cfunc,
+        recv,
+        args: vec![arg],
+        name,
+        owner,
+        return_type: types::BasicObject,
+        elidable: false,
+    });
+    // Helper returns INT2FIX(0) on incompatible encodings; Qtrue/Qfalse have RUBY_FIXNUM_FLAG clear.
+    let checked = fun.push_insn(block, hir::Insn::GuardNoBitsSet {
+        val: res,
+        mask: hir::Const::CUInt64(RUBY_FIXNUM_FLAG as u64),
+        mask_name: None,
+        reason: Box::new(hir::SideExitReason::GuardType(types::BoolExact)),
+        state,
+    });
+    Some(fun.push_insn(block, hir::Insn::RefineType { val: checked, new_type: types::BoolExact }))
+}
+
+fn inline_string_start_with(fun: &mut hir::Function, block: hir::BlockId, recv: hir::InsnId, args: &[hir::InsnId], state: hir::InsnId) -> Option<hir::InsnId> {
+    inline_str_or_sym_query(fun, block, recv, args, state, types::String, unsafe { rb_cString }, rb_zjit_str_start_with as *const u8, ID!(rb_zjit_str_start_with))
+}
+
+fn inline_string_end_with(fun: &mut hir::Function, block: hir::BlockId, recv: hir::InsnId, args: &[hir::InsnId], state: hir::InsnId) -> Option<hir::InsnId> {
+    inline_str_or_sym_query(fun, block, recv, args, state, types::String, unsafe { rb_cString }, rb_zjit_str_end_with as *const u8, ID!(rb_zjit_str_end_with))
+}
+
+fn inline_string_include(fun: &mut hir::Function, block: hir::BlockId, recv: hir::InsnId, args: &[hir::InsnId], state: hir::InsnId) -> Option<hir::InsnId> {
+    inline_str_or_sym_query(fun, block, recv, args, state, types::String, unsafe { rb_cString }, rb_zjit_str_include as *const u8, ID!(rb_zjit_str_include))
+}
+
+fn inline_symbol_start_with(fun: &mut hir::Function, block: hir::BlockId, recv: hir::InsnId, args: &[hir::InsnId], state: hir::InsnId) -> Option<hir::InsnId> {
+    inline_str_or_sym_query(fun, block, recv, args, state, types::Symbol, unsafe { rb_cSymbol }, rb_zjit_sym_start_with as *const u8, ID!(rb_zjit_sym_start_with))
+}
+
+fn inline_symbol_end_with(fun: &mut hir::Function, block: hir::BlockId, recv: hir::InsnId, args: &[hir::InsnId], state: hir::InsnId) -> Option<hir::InsnId> {
+    inline_str_or_sym_query(fun, block, recv, args, state, types::Symbol, unsafe { rb_cSymbol }, rb_zjit_sym_end_with as *const u8, ID!(rb_zjit_sym_end_with))
 }
 
 fn inline_array_eq(fun: &mut hir::Function, block: hir::BlockId, _recv: hir::InsnId, args: &[hir::InsnId], state: hir::InsnId) -> Option<hir::InsnId> {
