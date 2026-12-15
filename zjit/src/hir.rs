@@ -953,6 +953,8 @@ pub enum FieldName {
     RBASIC_FLAGS,
     code_iseq,
     captured_self,
+    ec_cfp,
+    cfp_self,
     shape_id,
     as_heap,
     fields_obj,
@@ -4390,6 +4392,32 @@ impl Function {
         }
     }
 
+    /// Whether a protected call with a receiver can be specialized with guard_caller_self_kind_of(). A method
+    /// of a module or a refinement is checked against an iclass or a refined class, so it stays generic.
+    fn can_guard_protected_call(lookup_cme: *const rb_callable_method_entry_t, def_type: rb_method_type_t) -> bool {
+        let defined_class = unsafe { (*lookup_cme).defined_class };
+        matches!(def_type, VM_METHOD_TYPE_ISEQ | VM_METHOD_TYPE_IVAR)
+            && unsafe { get_cme_def_type(lookup_cme) } == def_type
+            && unsafe { RB_TYPE_P(defined_class, RUBY_T_CLASS) }
+    }
+
+    /// Side-exit unless the self of the current frame is a kind of `class`, like vm_call_method() checks
+    /// for a protected method. The frame may be an inlined one, so read cfp->self instead of LoadSelf.
+    fn guard_caller_self_kind_of(&mut self, block: BlockId, class: VALUE, state: InsnId) {
+        let ec = self.load_ec(block);
+        let cfp = self.load_field(block, ec, FieldName::ec_cfp, RUBY_OFFSET_EC_CFP, types::CPtr);
+        let caller_self = self.load_field(block, cfp, FieldName::cfp_self, RUBY_OFFSET_CFP_SELF, types::BasicObject);
+        let class_insn = self.push_insn(block, Insn::Const { val: Const::Value(class) });
+        let is_kind_of = self.push_insn(block, Insn::IsA { val: caller_self, class: class_insn });
+        self.push_insn(block, Insn::GuardBitEquals {
+            val: is_kind_of,
+            expected: Const::Value(Qtrue),
+            reason: Box::new(SideExitReason::GuardType(Type::from_class(class))),
+            state,
+            recompile: None,
+        });
+    }
+
     /// Validate and normalize SendDirect arguments without emitting HIR.
     fn build_send_direct_args(&self, caller_args: &CallerArguments, caller_splat: Option<CallerSplat>, iseq: IseqPtr, has_block: bool) -> Result<SendDirectCall, SendDirectFailure> {
         can_direct_send(iseq, caller_args, has_block, caller_splat)?;
@@ -5434,10 +5462,15 @@ impl Function {
         let mid = unsafe { vm_ci_mid(ci) };
         let ResolvedMethod { lookup_cme, cme, def_type } = method;
         let visibility = unsafe { METHOD_ENTRY_VISI(lookup_cme) };
+        // A protected method called with a receiver needs the caller's self to be a kind of the method's class
+        let mut protected_class = None;
         match (visibility, flags & VM_CALL_FCALL != 0) {
             (METHOD_VISI_PUBLIC, _) => {}
             (METHOD_VISI_PRIVATE, true) => {}
             (METHOD_VISI_PROTECTED, true) => {}
+            (METHOD_VISI_PROTECTED, false) if Self::can_guard_protected_call(lookup_cme, def_type) => {
+                protected_class = Some(unsafe { (*lookup_cme).defined_class });
+            }
             _ => return Err(SendNotOptimizedNeedPermission),
         }
 
@@ -5571,6 +5604,9 @@ impl Function {
 
             // Add PatchPoint for method redefinition
             self.push_insn(block, Insn::PatchPoint { invariant: Invariant::MethodRedefined { klass, method: mid, cme: lookup_cme }, state });
+            if let Some(class) = protected_class {
+                self.guard_caller_self_kind_of(block, class, state);
+            }
 
             // Add GuardType for profiled receiver
             if let Some(profiled_type) = recv_spec.speculated_type() {
@@ -5625,6 +5661,9 @@ impl Function {
             }
 
             self.push_insn(block, Insn::PatchPoint { invariant: Invariant::MethodRedefined { klass, method: mid, cme: lookup_cme }, state });
+            if let Some(class) = protected_class {
+                self.guard_caller_self_kind_of(block, class, state);
+            }
 
             let id = unsafe { get_cme_def_body_attr_id(cme) };
             let result = match recv_spec {

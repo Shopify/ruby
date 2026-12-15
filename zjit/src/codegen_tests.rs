@@ -2602,6 +2602,33 @@ fn test_nested_local_access() {
 }
 
 #[test]
+fn test_protected_send_with_receiver() {
+    eval("
+        class C
+          def initialize(v) = @v = v
+          attr_reader :v
+          protected :v
+          protected def double = @v * 2
+          alias_method :twice, :double
+          protected :twice
+          def peek(o) = [o.v, o.double, o.twice, [1].map { o.v }.first]
+        end
+        class D < C
+          def peek_sub(o) = o.v
+        end
+        class Outsider
+          def try(o) = o.v
+        end
+        def test
+          c, d = C.new(1), D.new(2)
+          [c.peek(d), d.peek(c), d.peek_sub(c), (Outsider.new.try(c) rescue $!.message)]
+        end
+        test; test
+    ");
+    assert_snapshot!(inspect("test"), @r#"[[2, 4, 4, 2], [1, 2, 2, 1], 1, "protected method 'v' called for an instance of C"]"#);
+}
+
+#[test]
 fn test_send_with_local_written_by_blockiseq() {
     assert_snapshot!(inspect("
         def test

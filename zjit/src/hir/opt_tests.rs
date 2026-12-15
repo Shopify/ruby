@@ -24403,7 +24403,50 @@ mod hir_opt_tests {
     }
 
     #[test]
-    fn dont_optimize_call_to_protected_method_iseq() {
+    fn test_optimize_protected_attr_reader_with_receiver() {
+        eval("
+            class C
+              def initialize = @a = 1
+              attr_reader :a
+              protected :a
+              def test(o) = o.a
+            end
+            C.new.test(C.new); C.new.test(C.new)
+        ");
+        assert_snapshot!(hir_string_proc("C.instance_method(:test)"), @"
+        fn test@<compiled>:6:
+        bb1():
+          EntryPoint interpreter
+          v1:HeapBasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :o@0x1000
+          Jump bb3(v1, v3)
+        bb2():
+          EntryPoint JIT(0)
+          v6:HeapBasicObject = LoadArg :self@0
+          v7:BasicObject = LoadArg :o@1
+          Jump bb3(v6, v7)
+        bb3(v9:HeapBasicObject, v10:BasicObject):
+          PatchPoint NoSingletonClass(C@0x1008)
+          PatchPoint MethodRedefined(C@0x1008, a@0x1010, cme:0x1018)
+          v25:CPtr = LoadEC
+          v26:CPtr = LoadField v25, :ec_cfp@0x1040
+          v27:BasicObject = LoadField v26, :cfp_self@0x1041
+          v28:ClassSubclass[C@0x1008] = Const Value(VALUE(0x1008))
+          v29:BoolExact = IsA v27, v28
+          v30:TrueClass = GuardBitEquals v29, Value(true)
+          v31:ObjectSubclass[class_exact:C] = GuardType v10, ObjectSubclass[class_exact:C] recompile
+          v33:CShape = LoadField v31, :shape_id@0x1042
+          v34:CShape[0x1043] = GuardBitEquals v33, CShape(0x1043) recompile
+          v35:BasicObject = LoadField v31, :@a@0x1040
+          PatchPoint NoEPEscape(test)
+          CheckInterrupts
+          Return v35
+        ");
+    }
+
+    #[test]
+    fn guard_caller_self_of_protected_method_iseq() {
         eval(r#"
             class C
               protected def secret = 42
@@ -24426,9 +24469,17 @@ mod hir_opt_tests {
           PatchPoint SingleRactorMode
           PatchPoint StableConstantNames(0x1000, Obj)
           v12:ObjectSubclass[VALUE(0x1008)] = Const Value(VALUE(0x1008))
-          v14:BasicObject = Send v12, :secret # SendFallbackReason: Send: method private or protected and no FCALL
+          PatchPoint NoSingletonClass(C@0x1010)
+          PatchPoint MethodRedefined(C@0x1010, secret@0x1018, cme:0x1020)
+          v23:CPtr = LoadEC
+          v24:CPtr = LoadField v23, :ec_cfp@0x1048
+          v25:BasicObject = LoadField v24, :cfp_self@0x1049
+          v26:ClassSubclass[C@0x1010] = Const Value(VALUE(0x1010))
+          v27:BoolExact = IsA v25, v26
+          v28:TrueClass = GuardBitEquals v27, Value(true)
+          v30:Fixnum[42] = Const Value(42)
           CheckInterrupts
-          Return v14
+          Return v30
         ");
     }
 
