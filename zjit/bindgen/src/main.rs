@@ -379,6 +379,7 @@ fn main() {
         .allowlist_function("rb_zjit_str_include")
         .allowlist_function("rb_zjit_cached_cme")
         .allowlist_function("rb_zjit_call_data_cme")
+        .allowlist_function("rb_zjit_init_send_target_cd")
         .allowlist_function("rb_zjit_defined_ivar")
         .allowlist_function("rb_zjit_insn_leaf")
         .allowlist_type("jit_bindgen_constants")

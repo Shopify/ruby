@@ -3239,6 +3239,10 @@ pub struct Function {
     /// Maps each runtime counter instruction to the send that emitted it.
     /// Remove them before retrying a send that stayed dynamic.
     send_counters: HashMap<InsnId, InsnId>,
+    /// Call data made while compiling, e.g. for the method that `send(:name)` calls. HIR points to them
+    /// until the function is compiled, so each is boxed to keep its address; no generated code refers to them.
+    #[allow(clippy::vec_box)]
+    call_data: Vec<Box<rb_call_data>>,
     /// Superblock that targets all entry blocks. The sole root for RPO/dominator computation.
     pub entries_block: BlockId,
     /// Entry block for the interpreter
@@ -3544,6 +3548,7 @@ impl Function {
             union_find: UnionFind::new().into(),
             blocks: vec![Block::default(), Block::default()],
             send_counters: HashMap::new(),
+            call_data: Vec::new(),
             entries_block: BlockId(0),
             entry_block: BlockId(1),
             jit_entry_blocks: vec![],
@@ -5731,6 +5736,46 @@ impl Function {
         }
     }
 
+    /// Specialize `recv.send(:name, ...)` with a static Symbol into a call to `name`, like vm_call_opt_send().
+    /// Side exits keep the send's state, so the interpreter runs `send` again; only the callee frame drops `:name`.
+    fn type_specialize_symbol_send(&mut self, current_block: &mut BlockId, insn_id: InsnId, recv_spec: SpecializedReceiver, send_cme: *const rb_callable_method_entry_t) -> Result<InsnId, SendFallbackReason> {
+        let unsupported = Err(SendNotOptimizedMethodTypeOptimized(OptimizedMethodType::Send));
+        let (recv, cd, args, state, reason) = match self.resolve(insn_id).insn(self) {
+            &Insn::Send { recv, cd, block: None, ref args, caller_splat_length: None, state, reason } => (recv, cd, args.clone(), state, reason),
+            _ => return unsupported,
+        };
+        let flags = unsafe { rb_vm_ci_flag((*cd).ci) };
+        let Some((&name, target_args)) = args.split_first() else { return unsupported };
+        let Some(name) = self.type_of(name).ruby_object().filter(|name| name.static_sym_p()) else { return unsupported };
+        // The packed callinfo of the target can't carry keywords
+        if unspecializable_c_call_type(flags) {
+            return Err(ComplexArgPass);
+        }
+        let target_args = target_args.to_vec();
+        let mut target_cd = Box::new(rb_call_data { ci: std::ptr::null(), cc: std::ptr::null() });
+        if !unsafe { rb_zjit_init_send_target_cd(&mut *target_cd, rb_sym2id(name), target_args.len().try_into().unwrap()) } {
+            return unsupported;
+        }
+        // Only methods whose callee frame is set up from `send_frame_state` alone, and no alias
+        let target = Self::resolve_method(recv_spec.class(), target_cd.ci)?;
+        let callable = match target.def_type {
+            VM_METHOD_TYPE_ISEQ => !unsafe { get_def_iseq_ptr((*target.cme).def).params() }.flags.forwardable(),
+            VM_METHOD_TYPE_IVAR => true,
+            _ => false,
+        };
+        if !callable || target.lookup_cme != target.cme {
+            return unsupported;
+        }
+        let send_mid = unsafe { vm_ci_mid((*cd).ci) };
+        self.push_insn(*current_block, Insn::PatchPoint { invariant: Invariant::MethodRedefined { klass: recv_spec.class(), method: send_mid, cme: send_cme }, state });
+        let target_cd_ptr: *const rb_call_data = &*target_cd;
+        self.call_data.push(target_cd);
+        let send_frame_state = self.frame_state(state).with_replaced_args(&target_args, args.len());
+        let send_frame_state = self.push_insn(*current_block, Insn::Snapshot { state: Box::new(send_frame_state) });
+        let target_send = self.new_insn(Insn::Send { recv, cd: target_cd_ptr, block: None, args: target_args, caller_splat_length: None, state, reason });
+        self.type_specialize_send(current_block, target_send, recv_spec, target, send_frame_state)
+    }
+
     /// Look up the method that `ci` calls on instances of `klass`.
     fn resolve_method(klass: VALUE, ci: *const rb_callinfo) -> Result<ResolvedMethod, SendFallbackReason> {
         let mut cme = unsafe { rb_callable_method_entry(klass, vm_ci_mid(ci)) };
@@ -5995,9 +6040,10 @@ impl Function {
 
     /// Specialize `send` into `arm_block`, then jump to `join_block` with the result.
     fn specialize_send_arm(&mut self, mut arm_block: BlockId, send: Insn, recv_spec: SpecializedReceiver, method: Result<ResolvedMethod, SendFallbackReason>, join_block: BlockId) {
+        let Insn::Send { state, .. } = send else { panic!("Expected Send instruction, got {send:?}") };
         let arm_send = self.new_insn(send);
         self.insn_types[arm_send] = self.infer_type(arm_send);
-        let result = match method.and_then(|method| self.type_specialize_send(&mut arm_block, arm_send, recv_spec, method)) {
+        let result = match method.and_then(|method| self.type_specialize_send(&mut arm_block, arm_send, recv_spec, method, state)) {
             Ok(replacement) => {
                 self.make_equal_to(arm_send, replacement);
                 replacement
@@ -6011,7 +6057,9 @@ impl Function {
         self.push_insn(arm_block, Insn::Jump(BranchEdge { target: join_block, args: vec![result] }));
     }
 
-    fn type_specialize_send(&mut self, current_block: &mut BlockId, insn_id: InsnId, recv_spec: SpecializedReceiver, method: ResolvedMethod) -> Result<InsnId, SendFallbackReason> {
+    /// `send_frame_state` is the frame state the callee frame is set up with. It differs from the send's
+    /// state, which side exits use, when the send's operands are normalized, e.g. for `send(:name)`.
+    fn type_specialize_send(&mut self, current_block: &mut BlockId, insn_id: InsnId, recv_spec: SpecializedReceiver, method: ResolvedMethod, send_frame_state: InsnId) -> Result<InsnId, SendFallbackReason> {
         let mut block = *current_block;
         let (mut recv, cd, state, send_block, caller_splat_length, mut args) = match self.resolve(insn_id).insn(self) {
             &Insn::Send { recv, cd, state, block, caller_splat_length, ref args, .. } => (recv, cd, state, block, caller_splat_length, args.to_vec()),
@@ -6046,7 +6094,7 @@ impl Function {
         // the interpreter, so it must reconstruct the stack with the block arg present.
         // Only the direct-send frame setup uses `send_frame_state`, which has the nil
         // or Proc block arg stripped from the stack.
-        let mut send_frame_state = state;
+        let mut send_frame_state = send_frame_state;
         let mut kwrest_hash = None;
         let mut kwrest_guard: Option<(InsnId, Type)> = None;
         if flags & VM_CALL_KW_SPLAT != 0
@@ -6374,6 +6422,7 @@ impl Function {
         } else if !has_block && def_type == VM_METHOD_TYPE_OPTIMIZED {
             let opt_type: OptimizedMethodType = unsafe { get_cme_def_body_optimized_type(cme) }.into();
             match (opt_type, args.as_slice()) {
+                (OptimizedMethodType::Send, _) => self.type_specialize_symbol_send(current_block, insn_id, recv_spec, lookup_cme),
                 (OptimizedMethodType::Call, _) => {
                     // rb_optimized_call doesn't drop a nil or empty keyword splat or convert it
                     // to a Hash as the interpreter does, so keyword splats take the generic send.
@@ -6745,7 +6794,7 @@ impl Function {
                             }
                         };
                         let method = Self::resolve_method(recv_spec.class(), unsafe { (*cd).ci });
-                        match method.and_then(|method| self.type_specialize_send(&mut block, insn_id, recv_spec, method)) {
+                        match method.and_then(|method| self.type_specialize_send(&mut block, insn_id, recv_spec, method, state)) {
                             Ok(replacement) => self.make_equal_to(insn_id, replacement),
                             Err(reason) => {
                                 self.set_dynamic_send_reason(insn_id, reason);

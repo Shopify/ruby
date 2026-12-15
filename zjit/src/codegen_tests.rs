@@ -13689,3 +13689,86 @@ fn test_cd_cc_empty_megamorphic_ruby_box() {
     });
 }
 
+#[test]
+fn test_send_static_symbol() {
+    eval(r#"
+        class C
+          def initialize = @a = :ivar
+          attr_reader :a
+          def pub(x) = [:pub, x]
+          private def priv(x, y) = [:priv, x, y]
+          protected def prot = :prot
+          alias_method :aliased, :pub
+          def fwd(...) = pub(...)
+          def method_missing(name, *args) = [:mm, name, args]
+          def respond_to_missing?(*) = true
+        end
+        module R
+          refine(C) { def pub(x) = [:refined, x] }
+        end
+        class User
+          using R
+          def refined(c) = c.send(:pub, 9)
+        end
+        def run(c, dyn)
+          [c.send(:pub, 1), c.send(:priv, 2, 3), c.__send__(:prot), c.send(:a), c.send(dyn, 4),
+           c.send(:missing, 5), c.send(:aliased, 6), c.send(:fwd, 7), c.send(:class), User.new.refined(c)]
+        end
+        run(C.new, :pub); run(C.new, :pub)
+    "#);
+    assert_snapshot!(inspect(r#"
+        result = [run(C.new, "pub".to_sym)]
+        class C; def pub(x) = [:redefined, x]; end
+        result << run(C.new, :pub).first
+        class C; def send(*) = :own_send; end
+        result << run(C.new, :pub).first
+    "#), @"[[[:pub, 1], [:priv, 2, 3], :prot, :ivar, [:pub, 4], [:mm, :missing, [5]], [:pub, 6], [:pub, 7], C, [:refined, 9]], [:redefined, 1], :own_send]");
+}
+
+#[test]
+fn test_send_static_symbol_with_box() {
+    unsafe { std::env::set_var("RUBY_BOX", "1") };
+    set_call_threshold(2);
+    assert_snapshot!(inspect(r#"
+        class StandardError; def m = :main; end
+        box = Ruby::Box.new
+        box.eval(<<~BOX)
+          class StandardError; def m = :box; end
+          class Runner; def site(o) = o.send(:m); end
+        BOX
+        runner = box.eval("Runner.new")
+        def hot(runner, o) = runner.site(o)
+        5.times.map { hot(runner, ArgumentError.allocate) }
+    "#), @"[:box, :box, :box, :box, :box]");
+}
+
+#[test]
+fn test_send_static_symbol_with_keywords() {
+    eval("
+        class C
+          def sink(x) = x
+          def invoke(c) = c.send(:sink, k: 1)
+        end
+        c = C.new
+        3.times { c.invoke(c) }
+    ");
+    assert_snapshot!(inspect("c = C.new; c.invoke(c)"), @"{k: 1}");
+}
+
+#[test]
+fn test_send_static_symbol_to_cold_method() {
+    set_inline_threshold(0);
+    let num_profiles = get_option!(num_profiles);
+    set_call_threshold(CallThreshold::from(num_profiles) + 2);
+    eval(&format!(r#"
+        class C
+          private def cold(x) = (GC.start; x > 1 ? raise("cold #{{x}}") : x)
+          def run(x, call) = [x, call ? send(:cold, x) : x] rescue $!.message
+        end
+        c = C.new
+        2.times {{ c.run(0, false) }}
+        {num_profiles}.times {{ c.run(0, true) }}
+    "#));
+    assert_snapshot!(inspect("c = C.new; [c.run(0, true), c.run(1, true), c.run(2, true), c.run(1, true)]"), @r#"[[0, 0], [1, 1], "cold 2", [1, 1]]"#);
+}
+

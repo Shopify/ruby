@@ -5387,6 +5387,79 @@ mod hir_opt_tests {
     }
 
     #[test]
+    fn test_send_static_symbol_to_private_method() {
+        eval("
+            class C
+              private def priv(x) = [x]
+              def test(c, x) = c.send(:priv, x)
+            end
+            c = C.new
+            c.test(c, 1); c.test(c, 2)
+        ");
+        assert_snapshot!(hir_string_proc("C.instance_method(:test)"), @"
+        fn test@<compiled>:4:
+        bb1():
+          EntryPoint interpreter
+          v1:HeapBasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :c@0x1000
+          v4:BasicObject = LoadField v2, :x@0x1001
+          Jump bb3(v1, v3, v4)
+        bb2():
+          EntryPoint JIT(0)
+          v7:HeapBasicObject = LoadArg :self@0
+          v8:BasicObject = LoadArg :c@1
+          v9:BasicObject = LoadArg :x@2
+          Jump bb3(v7, v8, v9)
+        bb3(v11:HeapBasicObject, v12:BasicObject, v13:BasicObject):
+          v18:StaticSymbol[:priv] = Const Value(VALUE(0x1008))
+          PatchPoint MethodRedefined(C@0x1010, send@0x1018, cme:0x1020)
+          PatchPoint NoSingletonClass(C@0x1010)
+          PatchPoint MethodRedefined(C@0x1010, priv@0x1048, cme:0x1050)
+          v34:ObjectSubclass[class_exact:C] = GuardType v12, ObjectSubclass[class_exact:C] recompile
+          PushInlineFrame :priv, v34 (0x1078), num_args=1
+          v43:ArrayExact = NewArray v13
+          PopInlineFrame
+          PatchPoint NoEPEscape(test)
+          CheckInterrupts
+          Return v43
+        ");
+    }
+
+    #[test]
+    fn test_dont_specialize_send_static_symbol_with_keywords() {
+        eval("
+            class C
+              def sink(x) = x
+              def test(c) = c.send(:sink, k: 1)
+            end
+            c = C.new
+            c.test(c); c.test(c)
+        ");
+        assert_snapshot!(hir_string_proc("C.instance_method(:test)"), @"
+        fn test@<compiled>:4:
+        bb1():
+          EntryPoint interpreter
+          v1:HeapBasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :c@0x1000
+          Jump bb3(v1, v3)
+        bb2():
+          EntryPoint JIT(0)
+          v6:HeapBasicObject = LoadArg :self@0
+          v7:BasicObject = LoadArg :c@1
+          Jump bb3(v6, v7)
+        bb3(v9:HeapBasicObject, v10:BasicObject):
+          v15:StaticSymbol[:sink] = Const Value(VALUE(0x1008))
+          v17:Fixnum[1] = Const Value(1)
+          v19:BasicObject = Send v10, :send, v15, v17 # SendFallbackReason: Complex argument passing
+          PatchPoint NoEPEscape(test)
+          CheckInterrupts
+          Return v19
+        ");
+    }
+
+    #[test]
     fn test_send_to_instance_method() {
         eval("
             class C

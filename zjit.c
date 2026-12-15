@@ -373,6 +373,21 @@ rb_zjit_call_data_cme(const struct rb_call_data *cd)
     return lookup_cme;
 }
 
+// Set up the call data that `send(:mid, ...)` calls `mid` with, like vm_call_opt_send() with a static
+// Symbol, using a packed callinfo, which needs no allocation. Return false if it can't be packed.
+bool
+rb_zjit_init_send_target_cd(struct rb_call_data *cd, ID mid, unsigned int argc)
+{
+    // The target is looked up in the current box, and the code may run in another box
+    if (rb_box_available()) return false;
+
+    unsigned int flag = VM_CALL_FCALL | VM_CALL_OPT_SEND;
+    if (!VM_CI_EMBEDDABLE_P(mid, flag, argc, NULL)) return false;
+    cd->ci = vm_ci_new_id(mid, flag, argc, NULL);
+    cd->cc = vm_cc_empty();
+    return true;
+}
+
 /* Sets all of the required shape flags for the object including the layout type,
  * the frozen status, and the slot size. Mimics `rb_newobj`.
  */
