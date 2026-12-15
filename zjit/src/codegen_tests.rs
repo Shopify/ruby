@@ -216,6 +216,70 @@ fn test_function_stub_profiles_before_compiling() {
 }
 
 #[test]
+fn test_forward_block_param_proxy() {
+    eval("
+        def yielder(x) = yield(x) + (block_given? ? 10 : 0)
+        def forward(x, &block) = yielder(x, &block)
+        def forward_twice(x, &block) = forward(x, &block)
+        def test = [forward(1) { _1 * 2 }, forward_twice(2) { _1 * 3 }]
+        test; test
+    ");
+    assert_snapshot!(inspect("test"), @"[12, 16]");
+}
+
+#[test]
+fn test_forward_block_param_proxy_or_nil() {
+    eval("
+        def yielder = block_given? ? yield : :no_block
+        def forward(&block) = yielder(&block)
+        def forward_twice(&block) = forward(&block)
+        def test(i) = i % 3 == 0 ? forward_twice : forward_twice { :block }
+        6.times { test(_1) }
+    ");
+    assert_snapshot!(inspect("[test(0), test(1), test(3), test(4)]"), @"[:no_block, :block, :no_block, :block]");
+}
+
+#[test]
+fn test_forward_block_param_proxy_after_reassignment() {
+    eval("
+        def given = block_given? ? yield : :none
+        def forward(mode, &block)
+          block = nil if mode == :nil
+          block = -> { :other } if mode == :other
+          given(&block)
+        end
+        3.times { forward(:keep) { :block } }
+    ");
+    assert_snapshot!(inspect("[forward(:keep) { :block }, forward(:nil) { :block }, forward(:other) { :block }, forward(:keep), forward(:keep, &-> { :lambda })]"),
+        @"[:block, :none, :other, :none, :lambda]");
+}
+
+#[test]
+fn test_forward_block_param_proxy_with_break_and_return() {
+    eval("
+        def yielder = yield
+        def forward(&block) = yielder(&block)
+        def broken = forward { break :broken }
+        def returned
+          forward { return :returned }
+          :not_returned
+        end
+        3.times { broken; returned }
+    ");
+    assert_snapshot!(inspect("[broken, returned]"), @"[:broken, :returned]");
+}
+
+#[test]
+fn test_forward_block_param_proxy_from_block() {
+    eval("
+        def yielder(x) = yield(x)
+        def forward(&block) = [1, 2].map { |x| yielder(x, &block) }
+        3.times { forward { _1 * 10 } }
+    ");
+    assert_snapshot!(inspect("forward { _1 * 100 }"), @"[100, 200]");
+}
+
+#[test]
 fn test_putobject() {
     assert_snapshot!(inspect("
         def test = 1
