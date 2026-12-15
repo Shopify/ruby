@@ -4890,6 +4890,44 @@ impl Function {
         None
     }
 
+    /// Return the hottest profiled receiver types to specialize for a megamorphic send without
+    /// side-exiting: the single dominant type for SkewedMegamorphic, or up to 4 distinct types
+    /// for Megamorphic. Returns None when no non-singleton receiver types were recorded.
+    fn megamorphic_dispatch_types(&self, profiles: &ProfileOracle, recv: InsnId, state: InsnId) -> Option<Vec<ProfiledType>> {
+        const MAX_MEGAMORPHIC_TYPES: usize = 4;
+        let entries = profiles.get(state)?;
+        let recv = self.chase_insn(recv);
+        for (entry_insn, summary) in entries {
+            if self.chase_insn(*entry_insn) == recv {
+                // Only dispatch when all buckets are filled (> DISTRIBUTION_SIZE types seen).
+                // Partial buckets with `other > 0` come from observe_other() (e.g. singleton classes).
+                if summary.buckets().last().is_none_or(|pt| pt.is_empty()) {
+                    return None;
+                }
+                if summary.is_skewed_megamorphic() {
+                    return Some(vec![summary.bucket(0)]);
+                }
+                if summary.is_megamorphic() {
+                    let mut distinct: Vec<Type> = Vec::with_capacity(MAX_MEGAMORPHIC_TYPES);
+                    let mut selected = Vec::new();
+                    for &pt in summary.buckets() {
+                        if pt.is_empty() { break; }
+                        let expected = Type::from_profiled_type(pt);
+                        if distinct.iter().any(|ty| ty.bit_equal(expected)) {
+                            selected.push(pt);
+                        } else if distinct.len() < MAX_MEGAMORPHIC_TYPES {
+                            distinct.push(expected);
+                            selected.push(pt);
+                        }
+                    }
+                    return (!selected.is_empty()).then_some(selected);
+                }
+                return None;
+            }
+        }
+        None
+    }
+
     /// Interpolate an Integer or a Module like vm_objtostring(): when its #to_s is the original
     /// Integer#to_s or Module#to_s (check_cfunc(), so a refined or redefined #to_s takes the send
     /// path), use rb_fix_to_s(), which returns a shared frozen string for 0..9, or the module's
@@ -6057,6 +6095,10 @@ impl Function {
                         if can_dispatch && !class_statically_known {
                             if let Some(summary) = self.polymorphic_summary(&self.profiles, recv, state) {
                                 block = self.specialize_polymorphic_send(block, insn_id, summary.buckets());
+                                continue;
+                            }
+                            if let Some(profiled_types) = self.megamorphic_dispatch_types(&self.profiles, recv, state) {
+                                block = self.specialize_polymorphic_send(block, insn_id, &profiled_types);
                                 continue;
                             }
                         }

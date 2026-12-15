@@ -3282,6 +3282,18 @@ fn test_send_proc_subclass_block_arg_falls_back() {
 }
 
 #[test]
+fn test_megamorphic_send_dispatch() {
+    assert_snapshot!(inspect("
+        def call_m(x) = x.m
+        classes = 10.times.map { |i| Class.new { define_method(:m) { i } } }
+        objs = classes.map(&:new)
+        objs.each { |o| call_m(o) }
+        5.times { call_m(objs[0]) }
+        objs.map { |o| call_m(o) }
+    "), @"[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]");
+}
+
+#[test]
 fn test_send_symbol_block_arg() {
     assert_snapshot!(inspect("
         def test = [1, 2].map(&:to_s)

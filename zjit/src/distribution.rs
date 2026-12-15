@@ -126,7 +126,10 @@ impl<T: Copy + PartialEq + Default + std::fmt::Debug, const N: usize> Distributi
                 DistributionKind::Megamorphic
             }
         };
-        Self { kind, buckets: dist.buckets }
+        let mut order: [usize; N] = std::array::from_fn(|i| i);
+        order.sort_by(|&a, &b| dist.counts[b].cmp(&dist.counts[a]));
+        let buckets = std::array::from_fn(|i| dist.buckets[order[i]]);
+        Self { kind, buckets }
     }
 
     pub fn is_monomorphic(&self) -> bool {
