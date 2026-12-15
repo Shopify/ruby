@@ -14213,7 +14213,10 @@ ibf_load_iseq_each(struct ibf_load *load, rb_iseq_t *iseq, ibf_offset_t offset)
     const unsigned int iseq_size = (unsigned int)ibf_load_small_value(load, &reading_pos);
     const ibf_offset_t bytecode_offset = (ibf_offset_t)IBF_BODY_OFFSET(ibf_load_small_value(load, &reading_pos));
     const ibf_offset_t bytecode_size = (ibf_offset_t)ibf_load_small_value(load, &reading_pos);
-    const bool has_mark_bits = (bool)ibf_load_header_optional(load, &reading_pos, &present);
+    // A symbol operand loads as a heap object when the symbol already exists as a dynamic symbol,
+    // which the dumping process can't know. So always allocate mark bits for a loaded iseq.
+    (void)ibf_load_header_optional(load, &reading_pos, &present);
+    const bool has_mark_bits = true;
     const unsigned int param_flags = (unsigned int)ibf_load_header_optional(load, &reading_pos, &present);
     const unsigned int param_size = (unsigned int)ibf_load_header_optional(load, &reading_pos, &present);
     const int param_lead_num = (int)ibf_load_header_optional(load, &reading_pos, &present);
