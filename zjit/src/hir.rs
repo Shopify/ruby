@@ -5682,12 +5682,8 @@ impl Function {
             let id = unsafe { get_cme_def_body_attr_id(cme) };
             let result = match recv_spec {
                 SpecializedReceiver::Speculated { profiled_type } => {
-                    // TODO: attr_writer SetIvar has a null inline cache and may target a receiver
-                    // operand other than CFP self. Support it with a reprofile strategy that
-                    // profiles the receiver operand even after the send insn has finished profiling.
                     recv = self.guard_type_recompile(block, recv, Type::from_profiled_type(profiled_type), state, Recompile);
-                    let recompile = None;
-                    self.try_emit_optimized_setivar(block, recv, id, val, profiled_type, state, recompile)
+                    self.try_emit_optimized_setivar(block, recv, id, val, profiled_type, state, Some(Recompile))
                 }
                 SpecializedReceiver::Guaranteed { shape: Some(profiled_type), .. } => {
                     self.prepare_optimized_setivar(id, profiled_type)
