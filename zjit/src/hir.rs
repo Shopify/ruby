@@ -821,6 +821,8 @@ pub enum SendFallbackReason {
     SendOperandsNotFixnum,
     SendPolymorphicFallback,
     SendMethodEntryMiss,
+    /// A `send` whose method name is none of the profiled ones
+    SendNameMiss,
     SendDirectKeywordMismatch,
     SendDirectKeywordCountMismatch,
     SendDirectMissingKeyword,
@@ -894,6 +896,7 @@ impl Display for SendFallbackReason {
             SendOperandsNotFixnum => write!(f, "Send: operands are not fixnums"),
             SendPolymorphicFallback => write!(f, "Send: polymorphic fallback"),
             SendMethodEntryMiss => write!(f, "Send: receiver class doesn't call the profiled method"),
+            SendNameMiss => write!(f, "Send: method name is not profiled"),
             SendDirectKeywordMismatch => write!(f, "SendDirect: keyword mismatch"),
             SendDirectKeywordCountMismatch => write!(f, "SendDirect: keyword count mismatch"),
             SendDirectMissingKeyword => write!(f, "SendDirect: missing keyword"),
@@ -4104,8 +4107,8 @@ impl Function {
             | InvokeSuperForward { reason, .. }
             | InvokeBlock { reason, .. }
             => {
-                // Ignore intentional fallback sends from polymorphic or cached-CME dispatch.
-                if !matches!(*reason, SendFallbackReason::SendPolymorphicFallback | SendFallbackReason::SendMethodEntryMiss) {
+                // Ignore intentional fallback sends from polymorphic, CME, or send-name dispatch.
+                if !matches!(*reason, SendFallbackReason::SendPolymorphicFallback | SendFallbackReason::SendMethodEntryMiss | SendFallbackReason::SendNameMiss) {
                     *reason = dynamic_send_reason;
                 }
             }
@@ -5736,8 +5739,8 @@ impl Function {
         }
     }
 
-    /// Specialize `recv.send(:name, ...)` with a static Symbol into a call to `name`, like vm_call_opt_send().
-    /// Side exits keep the send's state, so the interpreter runs `send` again; only the callee frame drops `:name`.
+    /// Specialize `recv.send(name, ...)` into calls of the method named by a constant or profiled static Symbol.
+    /// Side exits keep the send's state, which re-runs `send`; only the callee frame drops the name.
     fn type_specialize_symbol_send(&mut self, current_block: &mut BlockId, insn_id: InsnId, recv_spec: SpecializedReceiver, send_cme: *const rb_callable_method_entry_t) -> Result<InsnId, SendFallbackReason> {
         let unsupported = Err(SendNotOptimizedMethodTypeOptimized(OptimizedMethodType::Send));
         let (recv, cd, args, state, reason) = match self.resolve(insn_id).insn(self) {
@@ -5745,35 +5748,95 @@ impl Function {
             _ => return unsupported,
         };
         let flags = unsafe { rb_vm_ci_flag((*cd).ci) };
-        let Some((&name, target_args)) = args.split_first() else { return unsupported };
-        let Some(name) = self.type_of(name).ruby_object().filter(|name| name.static_sym_p()) else { return unsupported };
+        let Some((&name_insn, target_args)) = args.split_first() else { return unsupported };
+        if reason == SendNameMiss {
+            return unsupported;
+        }
         // The packed callinfo of the target can't carry keywords
         if unspecializable_c_call_type(flags) {
             return Err(ComplexArgPass);
         }
         let target_args = target_args.to_vec();
-        let mut target_cd = Box::new(rb_call_data { ci: std::ptr::null(), cc: std::ptr::null() });
-        if !unsafe { rb_zjit_init_send_target_cd(&mut *target_cd, rb_sym2id(name), target_args.len().try_into().unwrap()) } {
+        let constant_name = self.type_of(name_insn).ruby_object().filter(|name| name.static_sym_p());
+        let names = match constant_name {
+            Some(name) => vec![name],
+            None => {
+                let frame_state = self.frame_state(state);
+                get_or_create_iseq_payload(frame_state.iseq).profile.get_send_names(frame_state.insn_idx)
+            }
+        };
+        let targets: Vec<_> = names.into_iter()
+            .filter_map(|name| self.symbol_send_target(recv_spec.class(), name, target_args.len()).map(|target| (name, target)))
+            .collect();
+        if targets.is_empty() {
             return unsupported;
         }
-        // Only methods whose callee frame is set up from `send_frame_state` alone, and no alias
-        let target = Self::resolve_method(recv_spec.class(), target_cd.ci)?;
+        let send_mid = unsafe { vm_ci_mid((*cd).ci) };
+        self.push_insn(*current_block, Insn::PatchPoint { invariant: Invariant::MethodRedefined { klass: recv_spec.class(), method: send_mid, cme: send_cme }, state });
+        let send_frame_state = self.frame_state(state).with_replaced_args(&target_args, args.len());
+        let send_frame_state = self.push_insn(*current_block, Insn::Snapshot { state: Box::new(send_frame_state) });
+        if constant_name.is_some() {
+            let (_, (target_cd, target)) = targets[0];
+            let target_send = self.new_insn(Insn::Send { recv, cd: target_cd, block: None, args: target_args, caller_splat_length: None, state, reason });
+            return self.type_specialize_send(current_block, target_send, recv_spec, target, send_frame_state);
+        }
+
+        let insn_idx = u32::try_from(self.frame_state_insn_idx(state)).unwrap();
+        let join_block = self.new_block(insn_idx);
+        let result = self.push_insn(join_block, Insn::Param);
+        self.insn_types[result] = types::BasicObject;
+        for (name, (target_cd, target)) in targets {
+            let mut call_block = self.new_block(insn_idx);
+            let next_block = self.new_block(insn_idx);
+            let expected_name = self.push_insn(*current_block, Insn::Const { val: Const::Value(name) });
+            let is_name = self.push_insn(*current_block, Insn::IsBitEqual { left: name_insn, right: expected_name });
+            self.push_insn(*current_block, Insn::CondBranch {
+                val: is_name,
+                if_true: BranchEdge { target: call_block, args: vec![] },
+                if_false: BranchEdge { target: next_block, args: vec![] },
+            });
+            let target_send = self.new_insn(Insn::Send { recv, cd: target_cd, block: None, args: target_args.clone(), caller_splat_length: None, state, reason });
+            let call_result = match self.type_specialize_send(&mut call_block, target_send, recv_spec, target, send_frame_state) {
+                Ok(call_result) => call_result,
+                Err(_) => self.push_send_name_miss(call_block, insn_id),
+            };
+            self.push_insn(call_block, Insn::Jump(BranchEdge { target: join_block, args: vec![call_result] }));
+            *current_block = next_block;
+        }
+        let miss_result = self.push_send_name_miss(*current_block, insn_id);
+        self.push_insn(*current_block, Insn::Jump(BranchEdge { target: join_block, args: vec![miss_result] }));
+        *current_block = join_block;
+        Ok(result)
+    }
+
+    /// Return the call data and the method that `send(name, ...)` calls on instances of `klass`, if the callee frame
+    /// can be set up from the send's operands alone: an ISEQ method or an attr_reader, not through an alias.
+    fn symbol_send_target(&mut self, klass: VALUE, name: VALUE, argc: usize) -> Option<(*const rb_call_data, ResolvedMethod)> {
+        let mut target_cd = Box::new(rb_call_data { ci: std::ptr::null(), cc: std::ptr::null() });
+        if !unsafe { rb_zjit_init_send_target_cd(&mut *target_cd, rb_sym2id(name), argc.try_into().unwrap()) } {
+            return None;
+        }
+        let target = Self::resolve_method(klass, target_cd.ci).ok()?;
         let callable = match target.def_type {
             VM_METHOD_TYPE_ISEQ => !unsafe { get_def_iseq_ptr((*target.cme).def).params() }.flags.forwardable(),
             VM_METHOD_TYPE_IVAR => true,
             _ => false,
         };
         if !callable || target.lookup_cme != target.cme {
-            return unsupported;
+            return None;
         }
-        let send_mid = unsafe { vm_ci_mid((*cd).ci) };
-        self.push_insn(*current_block, Insn::PatchPoint { invariant: Invariant::MethodRedefined { klass: recv_spec.class(), method: send_mid, cme: send_cme }, state });
         let target_cd_ptr: *const rb_call_data = &*target_cd;
         self.call_data.push(target_cd);
-        let send_frame_state = self.frame_state(state).with_replaced_args(&target_args, args.len());
-        let send_frame_state = self.push_insn(*current_block, Insn::Snapshot { state: Box::new(send_frame_state) });
-        let target_send = self.new_insn(Insn::Send { recv, cd: target_cd_ptr, block: None, args: target_args, caller_splat_length: None, state, reason });
-        self.type_specialize_send(current_block, target_send, recv_spec, target, send_frame_state)
+        Some((target_cd_ptr, target))
+    }
+
+    /// Push the original `send` as a generic send that won't be specialized by its method name again
+    fn push_send_name_miss(&mut self, block: BlockId, insn_id: InsnId) -> InsnId {
+        let mut send = self.resolve(insn_id).insn(self).clone();
+        if let Insn::Send { reason, .. } = &mut send {
+            *reason = SendNameMiss;
+        }
+        self.push_insn_typed(block, send)
     }
 
     /// Look up the method that `ci` calls on instances of `klass`.
@@ -6753,7 +6816,7 @@ impl Function {
                             | ReceiverTypeResolution::SkewedPolymorphic { profiled_type } => {
                                 // A polymorphic fallback only sees receivers that its dispatch arms
                                 // don't take, so a guard for the profiled type there would always fail.
-                                if matches!(reason, SendPolymorphicFallback | SendMethodEntryMiss) {
+                                if matches!(reason, SendPolymorphicFallback | SendMethodEntryMiss | SendNameMiss) {
                                     self.push_insn_id(block, insn_id);
                                     continue;
                                 }

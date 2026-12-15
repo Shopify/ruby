@@ -104,6 +104,7 @@ fn profile_insn_sample(
             // Profile all the arguments and self (+1).
             profile_operands(profiler, profile, argc + 1);
             profile_splat_length(profiler, profile, unsafe { (*cd).ci });
+            profile_send_name(profiler, profile, unsafe { (*cd).ci });
         }
         _ => return false,
     }
@@ -193,6 +194,25 @@ fn observe_profiled_type(profiler: &Profiler, distribution: &mut TypeDistributio
 
     VALUE::from(profiler.iseq).write_barrier(class);
     distribution.observe(ty);
+}
+
+/// Profile the method name of `send(name, ...)` or `__send__(name, ...)` when it's a static Symbol. Calls
+/// with other argument passing, whose name is elsewhere on the stack, are not profiled.
+fn profile_send_name(profiler: &mut Profiler, profile: &mut IseqProfile, ci: *const rb_callinfo) {
+    let mid = unsafe { vm_ci_mid(ci) };
+    let argc = usize::try_from(unsafe { vm_ci_argc(ci) }).unwrap();
+    let flags = unsafe { rb_vm_ci_flag(ci) };
+    let complex = VM_CALL_ARGS_SPLAT | VM_CALL_KW_SPLAT | VM_CALL_ARGS_BLOCKARG | VM_CALL_KWARG | VM_CALL_FORWARDING;
+    if (mid != ID!(send) && mid != ID!(__send__)) || argc == 0 || flags & complex != 0 {
+        return;
+    }
+    let name = profiler.peek_at_stack(isize::try_from(argc - 1).unwrap());
+    let distribution = profile.send_names.entry(profiler.insn_idx).or_insert_with(TypeDistribution::new);
+    if name.static_sym_p() {
+        distribution.observe(ProfiledType::object(name));
+    } else {
+        distribution.observe_other();
+    }
 }
 
 fn profile_splat_length(profiler: &mut Profiler, profile: &mut IseqProfile, ci: *const rb_callinfo) {
@@ -486,6 +506,9 @@ pub struct IseqProfile {
 
     /// Observed lengths of caller splat arrays for call instructions.
     splat_lengths: HashMap<YarvInsnIdx, SplatLengthDistribution>,
+
+    /// Static Symbols observed as the method name of `send` calls. They are immediates, so nothing to mark.
+    send_names: HashMap<YarvInsnIdx, TypeDistribution>,
 }
 
 impl IseqProfile {
@@ -494,6 +517,7 @@ impl IseqProfile {
             entries: Vec::new(),
             super_cme: HashMap::new(),
             splat_lengths: HashMap::new(),
+            send_names: HashMap::new(),
         }
     }
 
@@ -529,6 +553,11 @@ impl IseqProfile {
     pub fn get_splat_length_summary(&self, insn_idx: YarvInsnIdx) -> Option<SplatLengthDistributionSummary> {
         self.splat_lengths.get(&insn_idx)
             .map(SplatLengthDistributionSummary::new)
+    }
+
+    /// Return the static Symbols profiled as the method name of the `send` at `insn_idx`.
+    pub fn get_send_names(&self, insn_idx: YarvInsnIdx) -> Vec<VALUE> {
+        self.send_names.get(&insn_idx).map_or(vec![], |names| names.each_item().map(|name| name.class()).collect())
     }
 
     pub fn get_super_method_entry(&self, insn_idx: YarvInsnIdx) -> Option<*const rb_callable_method_entry_t> {

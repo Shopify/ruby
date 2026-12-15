@@ -5427,6 +5427,71 @@ mod hir_opt_tests {
     }
 
     #[test]
+    fn test_send_profiled_symbols() {
+        set_call_threshold(3);
+        eval("
+            class C
+              def a(x) = [:a, x]
+              def b(x) = [:b, x]
+              def test(c, name) = c.send(name, 1)
+            end
+            c = C.new
+            c.test(c, :a); c.test(c, :b)
+        ");
+        assert_snapshot!(hir_string_proc("C.instance_method(:test)"), @"
+        fn test@<compiled>:5:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :c@0x1000
+          v4:BasicObject = LoadField v2, :name@0x1001
+          Jump bb3(v1, v3, v4)
+        bb2():
+          EntryPoint JIT(0)
+          v7:BasicObject = LoadArg :self@0
+          v8:BasicObject = LoadArg :c@1
+          v9:BasicObject = LoadArg :name@2
+          Jump bb3(v7, v8, v9)
+        bb3(v11:BasicObject, v12:BasicObject, v13:BasicObject):
+          v19:Fixnum[1] = Const Value(1)
+          PatchPoint MethodRedefined(C@0x1008, send@0x1010, cme:0x1018)
+          v32:StaticSymbol[:b] = Const Value(VALUE(0x1040))
+          v33:CBool = IsBitEqual v13, v32
+          CondBranch v33, bb5(), bb6()
+        bb5():
+          PatchPoint NoSingletonClass(C@0x1008)
+          PatchPoint MethodRedefined(C@0x1008, b@0x1048, cme:0x1050)
+          v38:ObjectSubclass[class_exact:C] = GuardType v12, ObjectSubclass[class_exact:C] recompile
+          PushInlineFrame :b, v38 (0x1078), num_args=1
+          v58:StaticSymbol[:b] = Const Value(VALUE(0x1040))
+          v61:ArrayExact = NewArray v58, v19
+          PopInlineFrame
+          Jump bb4(v61)
+        bb6():
+          v41:StaticSymbol[:a] = Const Value(VALUE(0x1098))
+          v42:CBool = IsBitEqual v13, v41
+          CondBranch v42, bb7(), bb8()
+        bb7():
+          PatchPoint NoSingletonClass(C@0x1008)
+          PatchPoint MethodRedefined(C@0x1008, a@0x10a0, cme:0x10a8)
+          v47:ObjectSubclass[class_exact:C] = GuardType v12, ObjectSubclass[class_exact:C] recompile
+          PushInlineFrame :a, v47 (0x10d0), num_args=1
+          v75:StaticSymbol[:a] = Const Value(VALUE(0x1098))
+          v78:ArrayExact = NewArray v75, v19
+          PopInlineFrame
+          Jump bb4(v78)
+        bb8():
+          v50:BasicObject = Send v12, :send, v13, v19 # SendFallbackReason: Send: method name is not profiled
+          Jump bb4(v50)
+        bb4(v31:BasicObject):
+          PatchPoint NoEPEscape(test)
+          CheckInterrupts
+          Return v31
+        ");
+    }
+
+    #[test]
     fn test_dont_specialize_send_static_symbol_with_keywords() {
         eval("
             class C

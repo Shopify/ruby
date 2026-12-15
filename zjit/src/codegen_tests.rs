@@ -13772,3 +13772,69 @@ fn test_send_static_symbol_to_cold_method() {
     assert_snapshot!(inspect("c = C.new; [c.run(0, true), c.run(1, true), c.run(2, true), c.run(1, true)]"), @r#"[[0, 0], [1, 1], "cold 2", [1, 1]]"#);
 }
 
+#[test]
+fn test_send_profiled_symbols() {
+    eval(r#"
+        class V
+          def initialize = @n = :ivar
+          attr_reader :n
+          def visit_a(x) = [:a, x]
+          def visit_b(x) = [:b, x]
+          private def visit_c(x) = [:c, x]
+          def visit_d(x) = [:d, x]
+          def kw(x, k: 0) = [:kw, x, k]
+          def visit(name, x) = send(name, x)
+          def plain(name) = send(name)
+          def kwsend(name, x) = send(name, x, k: 1)
+        end
+        class ToStr
+          def to_str = "visit_a"
+        end
+        $heap = "visit_heap_#{rand(1)}".to_sym
+        V.define_method($heap) { |x| [:heap, x] }
+        def test(v, i) = [v.visit(:visit_a, i), v.visit(:visit_b, i), v.visit(:visit_c, i), v.plain(:n), v.kwsend(:kw, i)]
+        v = V.new
+        3.times { |i| test(v, i) }
+    "#);
+    assert_snapshot!(inspect(r#"
+        v = V.new
+        result = [test(v, 4), v.visit(:visit_d, 5), v.visit("visit_a", 6), v.visit(ToStr.new, 7), v.visit($heap, 8)]
+        class V; def visit_a(x) = [:a2, x]; end
+        result << v.visit(:visit_a, 9)
+    "#), @"[[[:a, 4], [:b, 4], [:c, 4], :ivar, [:kw, 4, 1]], [:d, 5], [:a, 6], [:a, 7], [:heap, 8], [:a2, 9]]");
+}
+
+#[test]
+fn test_send_profiled_symbol_with_box() {
+    unsafe { std::env::set_var("RUBY_BOX", "1") };
+    set_call_threshold(2);
+    assert_snapshot!(inspect(r#"
+        class StandardError; def m = :main; end
+        box = Ruby::Box.new
+        box.eval(<<~BOX)
+          class StandardError; def m = :box; end
+          class Runner; def site(o, name) = o.send(name); end
+        BOX
+        runner = box.eval("Runner.new")
+        def hot(runner, o) = runner.site(o, :m)
+        5.times.map { hot(runner, ArgumentError.allocate) }
+    "#), @"[:box, :box, :box, :box, :box]");
+}
+
+#[test]
+fn test_send_profiled_symbol_to_cold_method() {
+    set_inline_threshold(0);
+    let num_profiles = get_option!(num_profiles);
+    set_call_threshold(CallThreshold::from(num_profiles) + 2);
+    eval(&format!(r#"
+        class C
+          private def cold(x) = (GC.start; x > 1 ? raise("cold #{{x}}") : x)
+          def run(x, name) = [x, name ? send(name, x) : x] rescue $!.message
+        end
+        c = C.new
+        2.times {{ c.run(0, nil) }}
+        {num_profiles}.times {{ c.run(0, :cold) }}
+    "#));
+    assert_snapshot!(inspect("c = C.new; [c.run(0, :cold), c.run(1, :cold), c.run(2, :cold), c.run(1, :cold)]"), @r#"[[0, 0], [1, 1], "cold 2", [1, 1]]"#);
+}
+
