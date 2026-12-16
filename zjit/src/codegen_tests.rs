@@ -13555,3 +13555,14 @@ fn test_send_polymorphic_method_entry_check() {
         [run(subs[0].new(3), 4), run(Class.new(Base).new(5), 2), run(ov.new(3), 4), early(c, true)]
     "#), @"[10, 12, 37, [42, nil]]");
 }
+
+#[test]
+fn test_send_cfunc_polymorphic_method_entry_check() {
+    assert_snapshot!(inspect(r#"
+        subs = (0..9).map { Class.new }
+        def run(o) = o.frozen?
+        2.times { subs.each { |c| run(c.new) } }
+        override = Class.new { def frozen? = :custom }
+        [run(subs[0].new), run(subs[0].new.freeze), run(Class.new.new.freeze), run(override.new)]
+    "#), @"[false, true, true, :custom]");
+}
