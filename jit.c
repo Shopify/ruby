@@ -404,6 +404,12 @@ rb_get_iseq_body_param_kw_bits_start(const rb_iseq_t *iseq)
     return iseq_param_kw_bits_start(ISEQ_BODY(iseq));
 }
 
+int
+rb_get_iseq_body_param_kw_rest_start(const rb_iseq_t *iseq)
+{
+    return iseq_param_kw_rest_start(ISEQ_BODY(iseq));
+}
+
 const VALUE *
 rb_get_iseq_body_param_kw_default_values(const rb_iseq_t *iseq)
 {

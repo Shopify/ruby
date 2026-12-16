@@ -2585,6 +2585,7 @@ unsafe extern "C" {
     pub fn rb_get_iseq_body_param_kw_num(iseq: *const rb_iseq_t) -> ::std::os::raw::c_int;
     pub fn rb_get_iseq_body_param_kw_required_num(iseq: *const rb_iseq_t) -> ::std::os::raw::c_int;
     pub fn rb_get_iseq_body_param_kw_bits_start(iseq: *const rb_iseq_t) -> ::std::os::raw::c_int;
+    pub fn rb_get_iseq_body_param_kw_rest_start(iseq: *const rb_iseq_t) -> ::std::os::raw::c_int;
     pub fn rb_get_iseq_body_param_kw_default_values(iseq: *const rb_iseq_t) -> *const VALUE;
     pub fn rb_get_iseq_body_param_keyword_table(iseq: *const rb_iseq_t) -> *const ID;
     pub fn rb_get_iseq_body_param_size(iseq: *const rb_iseq_t) -> ::std::os::raw::c_uint;

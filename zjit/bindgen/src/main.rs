@@ -486,6 +486,7 @@ fn main() {
         .allowlist_function("rb_get_iseq_body_param_kw_num")
         .allowlist_function("rb_get_iseq_body_param_kw_required_num")
         .allowlist_function("rb_get_iseq_body_param_kw_bits_start")
+        .allowlist_function("rb_get_iseq_body_param_kw_rest_start")
         .allowlist_function("rb_get_iseq_body_param_kw_default_values")
         .allowlist_function("rb_get_iseq_body_param_keyword_table")
         .allowlist_function("rb_get_iseq_body_param_size")
