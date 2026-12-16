@@ -12512,3 +12512,20 @@ fn test_string_setbyte_chilled_literal() {
         $labels
     "#), @r#"["String#setbyte", "Object#set_b"]"#);
 }
+#[test]
+fn test_string_and_regexp_match_p() {
+    assert_snapshot!(inspect(r#"
+        def sm(s, re) = s.match?(re)
+        def rm(re, s) = re.match?(s)
+        def rm_nil(re) = re.match?(nil)
+        re = /\A\d+\z/
+        2.times { sm("123", re); rm(re, "123"); rm(re, :abc); rm_nil(re) }
+        bad_enc = (+"\xff").force_encoding(Encoding::UTF_8)
+        [
+          sm("456", re), sm("abc", re), sm("456", "45"),
+          rm(re, "789"), rm(re, "xyz"), rm(/\Aabc/, :abcdef), rm(re, nil), rm_nil(re),
+          (sm(bad_enc, /a/u) rescue $!.class),
+        ]
+    "#), @"[true, false, true, true, false, true, false, false, ArgumentError]");
+}
+

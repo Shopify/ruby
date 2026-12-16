@@ -238,6 +238,7 @@ pub fn init() -> Annotations {
     annotate!(rb_cString, "empty?", inline_string_empty_p, types::BoolExact, no_gc, leaf, elidable);
     annotate!(rb_cString, "<<", inline_string_append);
     annotate!(rb_cString, "==", inline_string_eq);
+    annotate!(rb_cString, "match?", inline_string_match_p);
     annotate!(rb_cString, "%", types::StringExact);
     annotate!(rb_cIOBuffer, "get_value", inline_io_buffer_get_value, types::Integer.union(types::Float));
     // Not elidable; has a side effect of setting the encoding if ENC_CODERANGE_UNKNOWN.
@@ -290,6 +291,7 @@ pub fn init() -> Annotations {
     annotate!(rb_cInteger, "[]", inline_integer_aref);
     annotate!(rb_cInteger, "to_s", types::StringExact);
     annotate!(rb_cRegexp, "to_s", types::StringExact);
+    annotate!(rb_cRegexp, "match?", inline_regexp_match_p);
     annotate!(rb_cFloat, "+", inline_float_plus);
     annotate!(rb_cFloat, "-", inline_float_minus);
     annotate!(rb_cFloat, "*", inline_float_mul);
@@ -769,6 +771,37 @@ fn inline_string_eq(fun: &mut hir::Function, block: hir::BlockId, recv: hir::Ins
         return Some(fun.push_insn(block, hir::Insn::Const { val: hir::Const::Value(Qfalse) }));
     }
     None
+}
+
+fn inline_string_match_p(fun: &mut hir::Function, block: hir::BlockId, recv: hir::InsnId, args: &[hir::InsnId], state: hir::InsnId) -> Option<hir::InsnId> {
+    let &[pat] = args else { return None; };
+    if fun.likely_a(recv, types::String, state) && fun.likely_a(pat, types::Regexp, state) {
+        let recv = fun.coerce_to(block, recv, types::String, state);
+        let pat = fun.coerce_to(block, pat, types::Regexp, state);
+        return Some(fun.push_insn(block, hir::Insn::RegexpMatchP { regexp: pat, string: recv, state }));
+    }
+    None
+}
+
+fn inline_regexp_match_p(fun: &mut hir::Function, block: hir::BlockId, recv: hir::InsnId, args: &[hir::InsnId], state: hir::InsnId) -> Option<hir::InsnId> {
+    let &[arg] = args else { return None; };
+    if !fun.likely_a(recv, types::Regexp, state) {
+        return None;
+    }
+    if fun.is_a(arg, types::NilClass) {
+        let _ = fun.coerce_to(block, recv, types::Regexp, state);
+        return Some(fun.push_insn(block, hir::Insn::Const { val: hir::Const::Value(Qfalse) }));
+    }
+    let arg_type = if fun.likely_a(arg, types::String, state) {
+        types::String
+    } else if fun.likely_a(arg, types::StaticSymbol, state) {
+        types::StaticSymbol
+    } else {
+        return None;
+    };
+    let recv = fun.coerce_to(block, recv, types::Regexp, state);
+    let arg = fun.coerce_to(block, arg, arg_type, state);
+    Some(fun.push_insn(block, hir::Insn::RegexpMatchP { regexp: recv, string: arg, state }))
 }
 
 fn inline_module_eqq(fun: &mut hir::Function, block: hir::BlockId, recv: hir::InsnId, args: &[hir::InsnId], _state: hir::InsnId) -> Option<hir::InsnId> {

@@ -31823,4 +31823,17 @@ mod hir_opt_tests {
         assert!(hir.contains("CondBranchHasType"), "{hir}");
         assert!(hir.contains("Send: polymorphic fallback"), "{hir}");
     }
+
+
+    #[test]
+    fn test_specialize_string_and_regexp_match_p() {
+        eval(r#"
+            def test(s) = [s.match?(/\A\d+\z/), /\A\d+\z/.match?(s), /\A\d+\z/.match?(nil)]
+            test("123")
+        "#);
+        let hir = hir_string("test");
+        assert_eq!(hir.matches("RegexpMatchP ").count(), 2, "expected 2 RegexpMatchP insns in HIR:\n{hir}");
+        assert!(hir.contains("Const Value(false)"), "expected nil match? folded to false in HIR:\n{hir}");
+    }
+
 }

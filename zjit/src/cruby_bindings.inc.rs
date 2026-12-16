@@ -2306,6 +2306,7 @@ unsafe extern "C" {
     pub static mut rb_vm_insn_count: u64;
     pub fn rb_class_allocate_instance(klass: VALUE) -> VALUE;
     pub fn rb_obj_equal(obj1: VALUE, obj2: VALUE) -> VALUE;
+    pub fn rb_reg_match_p(re: VALUE, str_: VALUE, pos: rb_len_t) -> VALUE;
     pub fn rb_reg_new_from_values(
         cnt: rb_len_t,
         elements: *const VALUE,

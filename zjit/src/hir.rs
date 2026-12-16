@@ -1138,6 +1138,7 @@ pub enum Insn {
     StringAppend { recv: InsnId, other: InsnId, state: InsnId },
     StringAppendCodepoint { recv: InsnId, other: InsnId, state: InsnId },
     StringEqual { left: InsnId, right: InsnId },
+    RegexpMatchP { regexp: InsnId, string: InsnId, state: InsnId },
 
     /// Read an unsigned integer from a pointer known to be in bounds
     LoadFixnum { ptr: InsnId, num_bytes: usize, byteswap: bool },
@@ -1616,6 +1617,11 @@ macro_rules! for_each_operand_impl {
                 $visit_one!(*left);
                 $visit_one!(*right);
             }
+            Insn::RegexpMatchP { regexp, string, state } => {
+                $visit_one!(*regexp);
+                $visit_one!(*string);
+                $visit_one!(*state);
+            }
             Insn::LoadFixnum { ptr, .. } => {
                 $visit_one!(*ptr);
             }
@@ -1973,6 +1979,7 @@ impl Insn {
             Insn::StringAppend { .. } => effects::Any,
             Insn::StringAppendCodepoint { .. } => effects::Any,
             Insn::StringEqual { .. } => Effect::write(abstract_heaps::Allocator),
+            Insn::RegexpMatchP { .. } => effects::Any,
             Insn::LoadFixnum { .. } => Effect::read(abstract_heaps::Other),
             Insn::ToRegexp { .. } => effects::Any,
             Insn::PutSpecialObject { .. } => effects::Any,
@@ -2408,6 +2415,7 @@ impl<'a> std::fmt::Display for InsnPrinter<'a> {
             Insn::StringEqual { left, right } => {
                 write!(f, "StringEqual {left}, {right}")
             }
+            Insn::RegexpMatchP { regexp, string, .. } => write!(f, "RegexpMatchP {regexp}, {string}"),
             Insn::LoadFixnum { ptr, num_bytes, byteswap } => {
                 let byteswap = if *byteswap { " byteswap" } else { "" };
                 write!(f, "LoadFixnum {ptr}, {num_bytes}{byteswap}")
@@ -4036,6 +4044,7 @@ impl Function {
             Insn::StringAppend { .. } => types::StringExact,
             Insn::StringAppendCodepoint { .. } => types::StringExact,
             Insn::StringEqual { .. } => types::BoolExact,
+            Insn::RegexpMatchP { .. } => types::BoolExact,
             Insn::LoadFixnum { .. } => types::Fixnum,
             Insn::ToRegexp { .. } => types::RegexpExact,
             Insn::NewArray { .. } => types::ArrayExact,
@@ -9155,6 +9164,10 @@ impl Function {
             Insn::StringEqual { left, right } => {
                 self.assert_subtype(insn_id, left, types::String)?;
                 self.assert_subtype(insn_id, right, types::String)
+            }
+            Insn::RegexpMatchP { regexp, string, .. } => {
+                self.assert_subtype(insn_id, regexp, types::Regexp)?;
+                self.assert_subtype(insn_id, string, types::String.union(types::StaticSymbol))
             }
             // Instructions with Array operands
             Insn::ArrayDup { val, .. } => self.assert_subtype(insn_id, val, types::ArrayExact),

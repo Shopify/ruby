@@ -747,6 +747,7 @@ fn gen_insn(cb: &mut CodeBlock, jit: &mut JITState, asm: &mut Assembler, functio
         Insn::StringAppend { recv, other, state } => gen_string_append(jit, asm, function, opnd!(recv), opnd!(other), &function.frame_state(*state)),
         Insn::StringAppendCodepoint { recv, other, state } => gen_string_append_codepoint(jit, asm, function, opnd!(recv), opnd!(other), &function.frame_state(*state)),
         Insn::StringEqual { left, right } => gen_string_equal(asm, opnd!(left), opnd!(right)),
+        Insn::RegexpMatchP { regexp, string, state } => gen_regexp_match_p(jit, asm, function, opnd!(regexp), opnd!(string), &function.frame_state(*state)),
         &Insn::LoadFixnum { ptr, num_bytes, byteswap } => gen_load_fixnum(asm, opnd!(ptr), num_bytes, byteswap),
         Insn::StringIntern { val, state } => gen_intern(jit, asm, function, opnd!(val), &function.frame_state(*state)),
         Insn::ToRegexp { opt, values, state } => gen_toregexp(jit, asm, function, *opt, opnds!(values), &function.frame_state(*state)),
@@ -2343,6 +2344,20 @@ fn gen_string_copy(jit: &mut JITState, asm: &mut Assembler, function: &Function,
 
 unsafe extern "C" {
     fn memcpy(dst: *mut c_void, src: *const c_void, n: usize) -> *mut c_void;
+}
+
+
+/// Codegen for Regexp#match?(str) and String#match?(regexp) without a frame.
+fn gen_regexp_match_p(
+    jit: &mut JITState,
+    asm: &mut Assembler,
+    function: &Function,
+    regexp: Opnd,
+    string: Opnd,
+    state: &FrameState,
+) -> Opnd {
+    gen_prepare_non_leaf_call(jit, asm, function, state);
+    asm_ccall!(asm, rb_reg_match_p, regexp, string, Opnd::Imm(0))
 }
 
 fn gen_string_equal(asm: &mut Assembler, left: Opnd, right: Opnd) -> lir::Opnd {

@@ -527,6 +527,8 @@ impl Type {
             Some(cruby::RUBY_T_STRING)
         } else if self.bit_equal(types::Hash) {
             Some(cruby::RUBY_T_HASH)
+        } else if self.bit_equal(types::Regexp) {
+            Some(cruby::RUBY_T_REGEXP)
         } else {
             None
         }
