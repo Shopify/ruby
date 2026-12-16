@@ -26,7 +26,7 @@ use crate::stats::{CompileError, exit_counter_for_compile_error, exit_counter_fo
 use crate::stats::{counter_ptr, with_compile_time_stat, trace_compile_phase, trace_compile_phase_with, Counter, Counter::{compile_time_ns, exit_compile_error}};
 use crate::{asm::CodeBlock, cruby::*, options::debug, virtualmem::CodePtr};
 use crate::backend::lir::{self, Assembler, CArgLocation, C_ARG_OPNDS, C_RET_OPND, CFP, EC, NATIVE_BASE_PTR, NATIVE_STACK_PTR, Opnd, SP, SideExit, SideExitRecompile, SideExitStackMap, SideExitTarget, StackMapEntry, Target, asm_ccall, asm_comment};
-use crate::hir::{self, iseq_to_hir, BlockId, Invariant, RangeType, SideExitReason::{self, *}, SpecialBackrefSymbol, SpecialObjectType};
+use crate::hir::{self, iseq_to_hir, BlockId, Dominators, Invariant, RangeType, SideExitReason::{self, *}, SpecialBackrefSymbol, SpecialObjectType};
 use crate::hir::{BlockHandler, CCallVariadicData, CCallWithFrameData, CondBranchHasTypeData, Const, FieldName, FrameState, Function, Insn, InsnId, Recompile, SendDirectData, SendFallbackReason, qualified_method_name};
 use crate::hir_type::{types, Type};
 use crate::options::{get_option, InlineDepth, DEFAULT_MAX_VERSIONS};
@@ -69,11 +69,21 @@ struct JITState {
     /// inlined frame push write a JITFrame into the slot selected by the current
     /// frame's depth; gen_prepare_non_leaf_call() writes the SP slot.
     jit_frame_size: usize,
+
+    /// Bytes above the top-level SP that a depth-0 stack overflow check needs to cover every
+    /// frame push in the function. See function_stack_peak().
+    function_stack_peak: usize,
+
+    /// Dominator tree of the HIR function, used to skip redundant stack overflow checks.
+    dominators: Dominators,
+
+    /// HIR blocks whose main path has already checked `function_stack_peak` at depth 0.
+    stack_checked_blocks: Vec<bool>,
 }
 
 impl JITState {
     /// Create a new JITState instance
-    fn new(version: IseqVersionRef, num_insns: usize, num_blocks: usize, jit_frame_size: usize) -> Self {
+    fn new(version: IseqVersionRef, num_insns: usize, num_blocks: usize, jit_frame_size: usize, function_stack_peak: usize, dominators: Dominators) -> Self {
         JITState {
             version,
             opnds: vec![None; num_insns],
@@ -81,6 +91,22 @@ impl JITState {
             jit_entries: Vec::default(),
             iseq_calls: Vec::default(),
             jit_frame_size,
+            function_stack_peak,
+            dominators,
+            stack_checked_blocks: vec![false; num_blocks],
+        }
+    }
+
+    fn stack_overflow_checked_at(&self, mut block: BlockId) -> bool {
+        loop {
+            if self.stack_checked_blocks[block.0 as usize] {
+                return true;
+            }
+            let idom = self.dominators.idom(block);
+            if idom == block {
+                return false;
+            }
+            block = idom;
         }
     }
 
@@ -470,7 +496,7 @@ fn gen_function(cb: &mut CodeBlock, iseq: IseqPtr, version: IseqVersionRef, func
         // One more slot below those holds the saved SP register that stack maps
         // are anchored on (see base_ptr_slot_offset()).
         let jit_frame_size = function.inlining_depth() + 2;
-        let mut jit = JITState::new(version, function.num_insns(), function.num_blocks(), jit_frame_size);
+        let mut jit = JITState::new(version, function.num_insns(), function.num_blocks(), jit_frame_size, function_stack_peak(function), Dominators::new(function));
         let mut asm = Assembler::new_with_stack_slots(jit_frame_size);
 
         // Mapping from HIR block IDs to LIR block IDs.
@@ -1158,7 +1184,7 @@ fn gen_ccall_with_frame(
     state: &FrameState,
 ) -> lir::Opnd {
     gen_incr_counter(asm, Counter::non_variadic_cfunc_optimized_send_count);
-    gen_stack_overflow_check(jit, asm, function, state, state.stack_size());
+    gen_stack_overflow_check(jit, asm, function, state, state);
 
     let args_with_recv_len = args.len() + 1;
     let caller_stack_size = state.stack().len() - args_with_recv_len;
@@ -1274,7 +1300,7 @@ fn gen_ccall_variadic(
     state: &FrameState,
 ) -> lir::Opnd {
     gen_incr_counter(asm, Counter::variadic_cfunc_optimized_send_count);
-    gen_stack_overflow_check(jit, asm, function, state, state.stack_size());
+    gen_stack_overflow_check(jit, asm, function, state, state);
 
     let args_with_recv_len = args.len() + 1;
 
@@ -1871,9 +1897,8 @@ fn gen_push_inline_frame(
     block: Option<lir::BlockHandler>,
     captured: Option<Opnd>,
 ) {
+    gen_stack_overflow_check(jit, asm, function, state, exit_state);
     let local_size = unsafe { get_iseq_body_local_table_size(iseq) }.to_usize();
-    let stack_growth = state.stack_size() + local_size + unsafe { get_iseq_body_stack_max(iseq) }.to_usize();
-    gen_stack_overflow_check(jit, asm, function, exit_state, stack_growth);
 
     // Save cfp->pc and cfp->sp for the caller frame.
     // Cannot use gen_prepare_non_leaf_call because we need special SP math.
@@ -2013,8 +2038,7 @@ fn gen_send_iseq_direct(
     // Bake the callinfo as a GC offset since a non-packed (`vm_ci_packed_p`) callinfo is a movable imemo_callinfo.
     let forwarded_ci = Opnd::Value(unsafe { (*cd).ci }.into());
     let local_size = unsafe { get_iseq_body_local_table_size(iseq) }.to_usize() + forwarded_argc;
-    let stack_growth = state.stack_size() + local_size + unsafe { get_iseq_body_stack_max(iseq) }.to_usize();
-    gen_stack_overflow_check(jit, asm, function, exit_state, stack_growth);
+    gen_stack_overflow_check(jit, asm, function, state, exit_state);
 
     // Save cfp->pc and cfp->sp for the caller frame
     // Can't use gen_prepare_non_leaf_call because we need special SP math.
@@ -2235,8 +2259,7 @@ fn gen_invoke_block_iseq_direct(
     gen_incr_counter(asm, Counter::block_iseq_direct_optimized_send_count);
 
     let local_size = unsafe { get_iseq_body_local_table_size(block_iseq) }.to_usize();
-    let stack_growth = state.stack_size() + local_size + unsafe { get_iseq_body_stack_max(block_iseq) }.to_usize();
-    gen_stack_overflow_check(jit, asm, function, state, stack_growth);
+    gen_stack_overflow_check(jit, asm, function, state, state);
 
     // `captured` is the guarded `struct rb_captured_block *` (block handler with the ISEQ tag
     // masked off). The HIR builder loaded it from the LEP and guarded the tag + iseq identity.
@@ -4047,17 +4070,75 @@ fn gen_push_frame(asm: &mut Assembler, argc: usize, state: &FrameState, frame: C
     asm.mov(cfp_opnd(RUBY_OFFSET_CFP_EP), ep);
 }
 
-/// Stack overflow check: fails if CFP<=SP at any point in the callee.
-fn gen_stack_overflow_check(jit: &mut JITState, asm: &mut Assembler, function: &Function, state: &FrameState, stack_growth: usize) {
-    asm_comment!(asm, "stack overflow check");
+/// Stack overflow check: skips the check when an enclosing depth-0 inline frame push or a
+/// dominating depth-0 block already checked `function_stack_peak`.
+fn gen_stack_overflow_check(jit: &mut JITState, asm: &mut Assembler, function: &Function, state: &FrameState, exit_state: &FrameState) {
+    if state.depth > 0 {
+        return;
+    }
+    let hir_block = asm.current_block().hir_block_id;
+    if jit.stack_overflow_checked_at(hir_block) {
+        return;
+    }
+    gen_stack_overflow_check_at(jit, asm, function, exit_state, jit.function_stack_peak);
+    jit.stack_checked_blocks[hir_block.0 as usize] = true;
+}
+
+/// The offset from SP that gen_stack_overflow_check() compares CFP with.
+fn stack_overflow_check_peak(stack_growth: usize) -> usize {
     // vm_push_frame() checks it against a decremented cfp, and CHECK_VM_STACK_OVERFLOW0
     // adds to the margin another control frame with `&bounds[1]`.
     const { assert!(RUBY_SIZEOF_CONTROL_FRAME % SIZEOF_VALUE == 0, "sizeof(rb_control_frame_t) is a multiple of sizeof(VALUE)"); }
     let cfp_growth = 2 * (RUBY_SIZEOF_CONTROL_FRAME / SIZEOF_VALUE);
-    let peak_offset = (cfp_growth + stack_growth) * SIZEOF_VALUE;
+    (cfp_growth + stack_growth) * SIZEOF_VALUE
+}
+
+/// Side-exit if CFP <= SP + peak_offset.
+fn gen_stack_overflow_check_at(jit: &mut JITState, asm: &mut Assembler, function: &Function, state: &FrameState, peak_offset: usize) {
+    asm_comment!(asm, "stack overflow check");
     let stack_limit = asm.lea(Opnd::mem(64, SP, peak_offset as i32));
     asm.cmp(CFP, stack_limit);
     asm.jbe(jit, side_exit(jit, function, state, StackOverflow));
+}
+
+/// The largest offset from the function's own SP that any frame push in the function needs.
+/// A push from a frame at depth `d` compares CFP - d frames with SP + the sizes of the d
+/// frames below it + its own peak.
+fn function_stack_peak(function: &Function) -> usize {
+    let mut max_peak = 0;
+    for block_id in function.reverse_post_order() {
+        for &insn_id in function.block(block_id).insns() {
+            let (stack_growth, state) = match function.find_ref(insn_id) {
+                &Insn::PushInlineFrame { iseq, state, .. } => {
+                    let local_size = unsafe { get_iseq_body_local_table_size(iseq) }.to_usize();
+                    (function.frame_state_ref(state).stack_size() + local_size + unsafe { get_iseq_body_stack_max(iseq) }.to_usize(), state)
+                }
+                Insn::CCallWithFrame(data) => (function.frame_state_ref(data.state).stack_size(), data.state),
+                Insn::CCallVariadic(data) => (function.frame_state_ref(data.state).stack_size(), data.state),
+                Insn::SendDirect(data) => {
+                    let forwarded_argc = if unsafe { data.iseq.params().flags.forwardable() } { data.args.len() } else { 0 };
+                    let local_size = unsafe { get_iseq_body_local_table_size(data.iseq) }.to_usize() + forwarded_argc;
+                    (function.frame_state_ref(data.state).stack_size() + local_size + unsafe { get_iseq_body_stack_max(data.iseq) }.to_usize(), data.state)
+                }
+                &Insn::InvokeBlockIseqDirect { iseq, state, .. } => {
+                    let local_size = unsafe { get_iseq_body_local_table_size(iseq) }.to_usize();
+                    (function.frame_state_ref(state).stack_size() + local_size + unsafe { get_iseq_body_stack_max(iseq) }.to_usize(), state)
+                }
+                _ => continue,
+            };
+            let mut state = function.frame_state_ref(state);
+            let mut peak = stack_overflow_check_peak(stack_growth) + state.depth * RUBY_SIZEOF_CONTROL_FRAME;
+            // Add the SP offset of each inlined frame below, like gen_push_inline_frame() does.
+            while let Some(caller) = state.caller() {
+                let caller_state = function.frame_state_ref(caller);
+                let local_size = unsafe { get_iseq_body_local_table_size(state.iseq) }.to_usize();
+                peak += (caller_state.stack_size() + usize::from(inlined_frame_has_receiver(caller_state)) + local_size + VM_ENV_DATA_SIZE.to_usize()) * SIZEOF_VALUE;
+                state = caller_state;
+            }
+            max_peak = max_peak.max(peak);
+        }
+    }
+    max_peak
 }
 
 /// Convert ISEQ into High-level IR
