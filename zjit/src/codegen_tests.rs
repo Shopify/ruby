@@ -114,6 +114,7 @@ fn test_breakpoint_hir_codegen() {
         0,
         0,
         crate::hir::Dominators::new(&function),
+        true,
     );
     let mut asm = Assembler::new();
     asm.new_block_without_id("test");

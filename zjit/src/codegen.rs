@@ -79,11 +79,14 @@ struct JITState {
 
     /// HIR blocks whose main path has already checked `function_stack_peak` at depth 0.
     stack_checked_blocks: Vec<bool>,
+
+    /// True if the function may execute any non-leaf call needing the SP stack-map anchor.
+    needs_base_ptr_anchor: bool,
 }
 
 impl JITState {
     /// Create a new JITState instance
-    fn new(version: IseqVersionRef, num_insns: usize, num_blocks: usize, jit_frame_size: usize, function_stack_peak: usize, dominators: Dominators) -> Self {
+    fn new(version: IseqVersionRef, num_insns: usize, num_blocks: usize, jit_frame_size: usize, function_stack_peak: usize, dominators: Dominators, needs_base_ptr_anchor: bool) -> Self {
         JITState {
             version,
             opnds: vec![None; num_insns],
@@ -94,6 +97,7 @@ impl JITState {
             function_stack_peak,
             dominators,
             stack_checked_blocks: vec![false; num_blocks],
+            needs_base_ptr_anchor,
         }
     }
 
@@ -496,15 +500,28 @@ fn gen_function(cb: &mut CodeBlock, iseq: IseqPtr, version: IseqVersionRef, func
         // One more slot below those holds the saved SP register that stack maps
         // are anchored on (see base_ptr_slot_offset()).
         let jit_frame_size = function.inlining_depth() + 2;
-        let mut jit = JITState::new(version, function.num_insns(), function.num_blocks(), jit_frame_size, function_stack_peak(function), Dominators::new(function));
+        let reverse_post_order = function.reverse_post_order();
+        let needs_base_ptr_anchor = reverse_post_order.iter().any(|&bb| {
+            bb != function.entries_block && function.block(bb).insns().any(|&id| {
+                let insn = function.find_ref(id);
+                !matches!(
+                    insn,
+                    Insn::EntryPoint { .. } | Insn::Return { .. } | Insn::Jump(_)
+                    | Insn::CondBranch { .. } | Insn::CondBranchTest { .. } | Insn::CondBranchHasType { .. }
+                    | Insn::SideExit { .. } | Insn::PushInlineFrame { .. } | Insn::PopInlineFrame { .. }
+                    | Insn::StoreField { .. } | Insn::WriteBarrier { .. }
+                ) && !crate::hir_effect::abstract_heaps::Stats
+                    .union(crate::hir_effect::abstract_heaps::Control)
+                    .includes(insn.effects_of().write_bits())
+            })
+        });
+        let mut jit = JITState::new(version, function.num_insns(), function.num_blocks(), jit_frame_size, function_stack_peak(function), Dominators::new(function), needs_base_ptr_anchor);
         let mut asm = Assembler::new_with_stack_slots(jit_frame_size);
 
         // Mapping from HIR block IDs to LIR block IDs.
         // This is is a one-to-one mapping from HIR to LIR blocks used for finding
         // jump targets in LIR (LIR should always jump to the head of an HIR block)
         let mut hir_to_lir: Vec<Option<lir::BlockId>> = vec![None; function.num_blocks()];
-
-        let reverse_post_order = function.reverse_post_order();
 
         // Create all LIR basic blocks corresponding to HIR basic blocks
         for (rpo_idx, &block_id) in reverse_post_order.iter().enumerate() {
@@ -797,7 +814,7 @@ fn gen_insn(cb: &mut CodeBlock, jit: &mut JITState, asm: &mut Assembler, functio
             no_output!(gen_push_inline_frame(jit, asm, function, *cme, *iseq, opnd!(recv), *num_args, &function.frame_state(*state), &function.frame_state(*exit_state), block.map(|bh| lower_block_handler(jit, bh)), captured.map(|c| jit.get_opnd(c))))
         },
         Insn::PopInlineFrame { iseq, argc, state } => {
-            no_output!(gen_pop_inline_frame(asm, *iseq, *argc, &function.frame_state(*state)))
+            no_output!(gen_pop_inline_frame(jit, asm, *iseq, *argc, &function.frame_state(*state)))
         },
         &Insn::InvokeSuper { cd, blockiseq, state, reason, .. } => gen_invokesuper(jit, asm, function, cd, blockiseq, &function.frame_state(state), reason),
         &Insn::InvokeSuperForward { cd, blockiseq, state, reason, .. } => gen_invokesuperforward(jit, asm, function, cd, blockiseq, &function.frame_state(state), reason),
@@ -1198,8 +1215,6 @@ fn gen_ccall_with_frame(
     stack_map.extend(build_stack_map(jit, function, &state.with_stack_size(caller_stack_size)));
     let jit_frame = gen_write_jit_frame(asm, state);
     gen_save_sp(asm, caller_stack_size);
-    asm_comment!(asm, "save SP as the stack map anchor");
-    asm.mov(Opnd::mem(64, NATIVE_BASE_PTR, jit.base_ptr_slot_native_base_ptr_offset()), SP);
     asm.stack_map(stack_map, jit_frame, state.depth);
 
     let block_handler_specval = if let Some(BlockHandler::BlockIseq(block_iseq)) = block {
@@ -1223,15 +1238,10 @@ fn gen_ccall_with_frame(
         forwarded_argc: None, // cfunc doesn't support forwarded arguments
     });
 
-    asm_comment!(asm, "switch to new SP register");
-    let sp_offset = (caller_stack_size + VM_ENV_DATA_SIZE.to_usize()) * SIZEOF_VALUE;
-    let new_sp = asm.add(SP, sp_offset.into());
-    asm.mov(SP, new_sp);
-
+    // Publish the pushed C frame to ec->cfp without modifying caller SP or CFP registers.
     asm_comment!(asm, "switch to new CFP");
-    let new_cfp = asm.sub(CFP, RUBY_SIZEOF_CONTROL_FRAME.into());
-    asm.mov(CFP, new_cfp);
-    asm.store(Opnd::mem(64, EC, RUBY_OFFSET_EC_CFP), CFP);
+    let new_cfp = asm.lea(Opnd::mem(64, CFP, -i32::try_from(RUBY_SIZEOF_CONTROL_FRAME).unwrap()));
+    asm.store(Opnd::mem(64, EC, RUBY_OFFSET_EC_CFP), new_cfp);
 
     let mut cfunc_args = vec![recv];
     cfunc_args.extend(args);
@@ -1239,13 +1249,7 @@ fn gen_ccall_with_frame(
     let result = asm.ccall(cfunc, cfunc_args);
 
     asm_comment!(asm, "pop C frame");
-    let new_cfp = asm.add(CFP, RUBY_SIZEOF_CONTROL_FRAME.into());
-    asm.mov(CFP, new_cfp);
     asm.store(Opnd::mem(64, EC, RUBY_OFFSET_EC_CFP), CFP);
-
-    asm_comment!(asm, "restore SP register for the caller");
-    let new_sp = asm.sub(SP, sp_offset.into());
-    asm.mov(SP, new_sp);
 
     result
 }
@@ -1318,8 +1322,6 @@ fn gen_ccall_variadic(
     stack_map.extend(build_stack_map(jit, function, &state.with_stack_size(caller_stack_size)));
     let jit_frame = gen_write_jit_frame(asm, state);
     gen_save_sp(asm, caller_stack_size);
-    asm_comment!(asm, "save SP as the stack map anchor");
-    asm.mov(Opnd::mem(64, NATIVE_BASE_PTR, jit.base_ptr_slot_native_base_ptr_offset()), SP);
     asm.stack_map(stack_map, jit_frame, state.depth);
 
     let block_handler_specval = if let Some(BlockHandler::BlockIseq(blockiseq)) = block {
@@ -1338,28 +1340,17 @@ fn gen_ccall_variadic(
         forwarded_argc: None, // cfunc doesn't support forwarded arguments
     });
 
-    asm_comment!(asm, "switch to new SP register");
-    let sp_offset = (caller_stack_size + VM_ENV_DATA_SIZE.to_usize()) * SIZEOF_VALUE;
-    let new_sp = asm.add(SP, sp_offset.into());
-    asm.mov(SP, new_sp);
-
+    // Publish the pushed C frame to ec->cfp without modifying caller SP or CFP registers.
     asm_comment!(asm, "switch to new CFP");
-    let new_cfp = asm.sub(CFP, RUBY_SIZEOF_CONTROL_FRAME.into());
-    asm.mov(CFP, new_cfp);
-    asm.store(Opnd::mem(64, EC, RUBY_OFFSET_EC_CFP), CFP);
+    let new_cfp = asm.lea(Opnd::mem(64, CFP, -i32::try_from(RUBY_SIZEOF_CONTROL_FRAME).unwrap()));
+    asm.store(Opnd::mem(64, EC, RUBY_OFFSET_EC_CFP), new_cfp);
 
     let argv_ptr = gen_push_opnds(jit, asm, &args);
     asm.count_call_to_with(|| qualified_method_name(unsafe { (*cme).owner }, name));
     let result = asm.ccall(cfunc, vec![args.len().into(), argv_ptr, recv]);
 
     asm_comment!(asm, "pop C frame");
-    let new_cfp = asm.add(CFP, RUBY_SIZEOF_CONTROL_FRAME.into());
-    asm.mov(CFP, new_cfp);
     asm.store(Opnd::mem(64, EC, RUBY_OFFSET_EC_CFP), CFP);
-
-    asm_comment!(asm, "restore SP register for the caller");
-    let new_sp = asm.sub(SP, sp_offset.into());
-    asm.mov(SP, new_sp);
 
     result
 }
@@ -1492,9 +1483,14 @@ fn gen_check_interrupts(jit: &mut JITState, asm: &mut Assembler, function: &Func
     asm_comment!(asm, "RUBY_VM_CHECK_INTS(ec)");
     // Not checking interrupt_mask since it's zero outside finalize_deferred_heap_pages,
     // signal_exec, or rb_postponed_job_flush.
-    let interrupt_flag = asm.load(Opnd::mem(32, EC, RUBY_OFFSET_EC_INTERRUPT_FLAG));
-    asm.test(interrupt_flag, interrupt_flag);
-    asm.jnz(jit, side_exit(jit, function, state, SideExitReason::Interrupt));
+    if cfg!(target_arch = "x86_64") {
+        asm.cmp(Opnd::mem(32, EC, RUBY_OFFSET_EC_INTERRUPT_FLAG), 0.into());
+        asm.jne(jit, side_exit(jit, function, state, SideExitReason::Interrupt));
+    } else {
+        let interrupt_flag = asm.load(Opnd::mem(32, EC, RUBY_OFFSET_EC_INTERRUPT_FLAG));
+        asm.test(interrupt_flag, interrupt_flag);
+        asm.jnz(jit, side_exit(jit, function, state, SideExitReason::Interrupt));
+    }
 }
 
 fn gen_hash_dup(
@@ -1983,17 +1979,19 @@ fn gen_push_inline_frame(
 
     let sp_offset = (state.stack().len() + local_size - num_args.to_usize() + VM_ENV_DATA_SIZE.to_usize()) * SIZEOF_VALUE;
     asm_comment!(asm, "switch to inlined callee SP");
-    let new_sp = asm.add(SP, sp_offset.into());
-    asm.mov(SP, new_sp);
+    asm.add_into(SP, sp_offset.into());
+    if jit.needs_base_ptr_anchor {
+        asm.mov(Opnd::mem(64, NATIVE_BASE_PTR, jit.base_ptr_slot_native_base_ptr_offset()), SP);
+    }
 
     asm_comment!(asm, "switch to inlined callee CFP");
-    let new_cfp = asm.sub(CFP, RUBY_SIZEOF_CONTROL_FRAME.into());
-    asm.mov(CFP, new_cfp);
+    asm.sub_into(CFP, RUBY_SIZEOF_CONTROL_FRAME.into());
     asm.store(Opnd::mem(64, EC, RUBY_OFFSET_EC_CFP), CFP);
 }
 
 /// Pop the interpreter frame for an inlined callee, restoring the caller's SP and CFP.
 fn gen_pop_inline_frame(
+    jit: &JITState,
     asm: &mut Assembler,
     iseq: IseqPtr,
     argc: usize,
@@ -2004,6 +2002,9 @@ fn gen_pop_inline_frame(
 
     asm_comment!(asm, "restore caller SP after inline");
     asm.sub_into(SP, sp_offset.into());
+    if jit.needs_base_ptr_anchor {
+        asm.mov(Opnd::mem(64, NATIVE_BASE_PTR, jit.base_ptr_slot_native_base_ptr_offset()), SP);
+    }
 
     asm_comment!(asm, "restore caller CFP after inline");
     asm.add_into(CFP, RUBY_SIZEOF_CONTROL_FRAME.into());
@@ -2095,12 +2096,10 @@ fn gen_send_iseq_direct(
 
     asm_comment!(asm, "switch to new SP register");
     let sp_offset = (state.stack().len() + local_size - args.len() + VM_ENV_DATA_SIZE.to_usize()) * SIZEOF_VALUE;
-    let new_sp = asm.add(SP, sp_offset.into());
-    asm.mov(SP, new_sp);
+    asm.add_into(SP, sp_offset.into());
 
     asm_comment!(asm, "switch to new CFP");
-    let new_cfp = asm.sub(CFP, RUBY_SIZEOF_CONTROL_FRAME.into());
-    asm.mov(CFP, new_cfp); // will be published at `ec->cfp` after callee's entrypoint
+    asm.sub_into(CFP, RUBY_SIZEOF_CONTROL_FRAME.into()); // will be published at `ec->cfp` after callee's entrypoint
 
     let params = unsafe { iseq.params() };
 
@@ -2150,8 +2149,7 @@ fn gen_send_iseq_direct(
     asm.je(jit, ZJITState::get_exit_trampoline().into());
 
     asm_comment!(asm, "restore SP register for the caller");
-    let new_sp = asm.sub(SP, sp_offset.into());
-    asm.mov(SP, new_sp);
+    asm.sub_into(SP, sp_offset.into());
 
     ret
 }
@@ -2289,12 +2287,10 @@ fn gen_invoke_block_iseq_direct(
 
     asm_comment!(asm, "switch to new SP register");
     let sp_offset = (stack_size + local_size + VM_ENV_DATA_SIZE.to_usize()) * SIZEOF_VALUE;
-    let new_sp = asm.add(SP, sp_offset.into());
-    asm.mov(SP, new_sp);
+    asm.add_into(SP, sp_offset.into());
 
     asm_comment!(asm, "switch to new CFP");
-    let new_cfp = asm.sub(CFP, RUBY_SIZEOF_CONTROL_FRAME.into());
-    asm.mov(CFP, new_cfp); // will be published at `ec->cfp` after callee's entrypoint
+    asm.sub_into(CFP, RUBY_SIZEOF_CONTROL_FRAME.into()); // will be published at `ec->cfp` after callee's entrypoint
 
     // JIT-to-JIT convention: self as c_args[0], then positional args. The block is
     // gated to simple + lead-only + exact arity, so there are no optionals/kw/block.
@@ -2313,8 +2309,7 @@ fn gen_invoke_block_iseq_direct(
     asm.je(jit, ZJITState::get_exit_trampoline().into());
 
     asm_comment!(asm, "restore SP register for the caller");
-    let new_sp = asm.sub(SP, sp_offset.into());
-    asm.mov(SP, new_sp);
+    asm.sub_into(SP, sp_offset.into());
 
     ret
 }
@@ -3136,6 +3131,10 @@ fn gen_entry_point(jit: &mut JITState, asm: &mut Assembler, jit_entry_idx: Optio
     // point, but they leave ec->cfp pointing at the caller until cfp->jit_return
     // is valid so signal-based frame walkers never observe a half-published callee.
     asm.mov(Opnd::mem(64, EC, RUBY_OFFSET_EC_CFP), CFP);
+    if jit.needs_base_ptr_anchor {
+        asm_comment!(asm, "save SP as the stack map anchor");
+        asm.mov(Opnd::mem(64, NATIVE_BASE_PTR, jit.base_ptr_slot_native_base_ptr_offset()), SP);
+    }
 }
 
 /// Compile code that exits from JIT code with a return value
@@ -3143,8 +3142,7 @@ fn gen_return(asm: &mut Assembler, val: lir::Opnd) {
     // Pop the current frame (ec->cfp++)
     // Note: the return PC is already in the previous CFP
     asm_comment!(asm, "pop stack frame");
-    let incr_cfp = asm.add(CFP, RUBY_SIZEOF_CONTROL_FRAME.into());
-    asm.mov(CFP, incr_cfp);
+    asm.add_into(CFP, RUBY_SIZEOF_CONTROL_FRAME.into());
     asm.mov(Opnd::mem(64, EC, RUBY_OFFSET_EC_CFP), CFP);
 
     // Order here is important. Because we're about to tear down the frame,
@@ -3456,8 +3454,13 @@ fn gen_cond_branch_has_type(jit: &mut JITState, asm: &mut Assembler, val: lir::O
         }
 
         // Heap object -> check klass field
-        let klass = asm.load(Opnd::mem(64, val, RUBY_OFFSET_RBASIC_KLASS));
-        asm.cmp(klass, Opnd::Value(expected_class));
+        if cfg!(target_arch = "x86_64") {
+            let expected = asm.load(Opnd::Value(expected_class));
+            asm.cmp(Opnd::mem(64, val, RUBY_OFFSET_RBASIC_KLASS), expected);
+        } else {
+            let klass = asm.load(Opnd::mem(64, val, RUBY_OFFSET_RBASIC_KLASS));
+            asm.cmp(klass, Opnd::Value(expected_class));
+        }
         lir::Insn::Je
     } else if let Some(builtin_type) = ty.builtin_type_equivalent() {
         // If val isn't in a register, load it to use it as the base of Opnd::mem later.
@@ -3538,9 +3541,13 @@ fn gen_guard_type(jit: &mut JITState, asm: &mut Assembler, function: &Function, 
         }
 
         // Load the class from the object's klass field
-        let klass = asm.load(Opnd::mem(64, val, RUBY_OFFSET_RBASIC_KLASS));
-
-        asm.cmp(klass, Opnd::Value(expected_class));
+        if cfg!(target_arch = "x86_64") {
+            let expected = asm.load(Opnd::Value(expected_class));
+            asm.cmp(Opnd::mem(64, val, RUBY_OFFSET_RBASIC_KLASS), expected);
+        } else {
+            let klass = asm.load(Opnd::mem(64, val, RUBY_OFFSET_RBASIC_KLASS));
+            asm.cmp(klass, Opnd::Value(expected_class));
+        }
         asm.jne(jit, side_exit);
     } else if let Some(builtin_type) = guard_type.builtin_type_equivalent() {
         let side = side_exit_with_recompile(jit, function, state, GuardType(guard_type), recompile);
@@ -3828,9 +3835,13 @@ fn gen_save_sp(asm: &mut Assembler, stack_size: usize) {
     // an extra register for asm.lea(), but you'll need to manage the SP offset like YJIT does.
     gen_incr_counter(asm, Counter::vm_write_sp_count);
     asm_comment!(asm, "save SP to CFP: {}", stack_size);
-    let sp_addr = asm.lea(Opnd::mem(64, SP, stack_size as i32 * SIZEOF_VALUE_I32));
     let cfp_sp = Opnd::mem(64, CFP, RUBY_OFFSET_CFP_SP);
-    asm.mov(cfp_sp, sp_addr);
+    if stack_size == 0 {
+        asm.mov(cfp_sp, SP);
+    } else {
+        let sp_addr = asm.lea(Opnd::mem(64, SP, stack_size as i32 * SIZEOF_VALUE_I32));
+        asm.mov(cfp_sp, sp_addr);
+    }
 }
 
 /// Spill the operand stack to `cfp->sp` memory.
@@ -3983,11 +3994,6 @@ fn gen_prepare_non_leaf_call_with_operand_stack(
         }
     }
     let jit_frame = gen_prepare_call_with_gc(asm, state, false);
-
-    // NOTE(alan): This store can be done once per CFP switch, but analysis is required
-    //             to avoid the store in functions that make no non-leaf call.
-    asm_comment!(asm, "save SP as the stack map anchor");
-    asm.mov(Opnd::mem(64, NATIVE_BASE_PTR, jit.base_ptr_slot_native_base_ptr_offset()), SP);
 
     // Remember the stack map in case it raises an exception
     // and the interpreter uses the stack for handling the exception

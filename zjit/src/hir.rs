@@ -1967,7 +1967,7 @@ impl Insn {
 
     // TODO(Jacob): Model SP. ie, all allocations modify stack size but using the effect for stack modification feels excessive
     // TODO(Jacob): Add sideeffect failure bit
-    fn effects_of(&self) -> Effect {
+    pub(crate) fn effects_of(&self) -> Effect {
         const allocates: Effect = Effect::read_write(abstract_heaps::PC.union(abstract_heaps::Allocator), abstract_heaps::Allocator);
         match &self {
             Insn::Comment { .. } => effects::Empty,
