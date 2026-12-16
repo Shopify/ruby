@@ -3575,6 +3575,37 @@ fn test_send_kwrest_with_forwarded_frame_block() {
 }
 
 #[test]
+fn test_array_push_inline_fast_path() {
+    assert_snapshot!(inspect("
+        class SubArr < Array; end
+        def push_one(a, v) = (a << v; a.size)
+        def map_add(a) = a.map { |x| x + 1 }
+        def sel_even(a) = a.select { |x| x.even? }
+        a = []
+        10.times { |i| push_one(a, i) }
+        old_embed = []
+        old_heap = (0..10).to_a
+        3.times { GC.start }
+        4.times { |i| push_one(old_embed, +\"e#{i}\") }
+        4.times { |i| push_one(old_heap, +\"h#{i}\") }
+        shared = (0..20).to_a
+        shared.shift
+        push_one(shared, 99)
+        root = (0..20).to_a
+        slice = root[1..]
+        push_one(root, 77)
+        frozen_err = begin; push_one([].freeze, 1); rescue FrozenError; :frozen; end
+        sub = SubArr.new
+        sub.instance_variable_set(:@k, :v)
+        4.times { |i| push_one(sub, i) }
+        map_add([1, 2, 3]); map_add([1, 2, 3])
+        sel_even([1, 2, 3, 4]); sel_even([1, 2, 3, 4])
+        GC.verify_internal_consistency if GC.respond_to?(:verify_internal_consistency)
+        [a.size, old_embed, old_heap.last(2), shared.last, root.last, slice.last, frozen_err, sub.to_a, sub.instance_variable_get(:@k), map_add([10, 20]), sel_even([1, 2, 3, 4, 5, 6])]
+    "), @r#"[10, ["e0", "e1", "e2", "e3"], ["h2", "h3"], 99, 77, 20, :frozen, [0, 1, 2, 3], :v, [11, 21], [2, 4, 6]]"#);
+}
+
+#[test]
 fn test_send_req_kwreq() {
     assert_snapshot!(inspect("
         def test(a, c:) = [a, c]

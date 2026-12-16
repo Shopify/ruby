@@ -879,7 +879,7 @@ fn gen_insn(cb: &mut CodeBlock, jit: &mut JITState, asm: &mut Assembler, functio
         &Insn::HashCopy { val, state } => { gen_hash_copy(asm, opnd!(val), &function.frame_state(state)) },
         &Insn::HashAref { hash, key, state } => { gen_hash_aref(jit, asm, function, opnd!(hash), opnd!(key), &function.frame_state(state)) },
         &Insn::HashAset { hash, key, val, state } => { no_output!(gen_hash_aset(jit, asm, function, opnd!(hash), opnd!(key), opnd!(val), &function.frame_state(state))) },
-        &Insn::ArrayPush { array, val, state } => { no_output!(gen_array_push(asm, opnd!(array), opnd!(val), &function.frame_state(state))) },
+        &Insn::ArrayPush { array, val, state } => { no_output!(gen_array_push(jit, asm, opnd!(array), opnd!(val), function.type_of(val), &function.frame_state(state))) },
         &Insn::ToNewArray { val, state } => { gen_to_new_array(jit, asm, function, opnd!(val), &function.frame_state(state)) },
         &Insn::ToArray { val, state } => { gen_to_array(jit, asm, function, opnd!(val), &function.frame_state(state)) },
         &Insn::DefinedIvar { self_val, id, pushval, .. } => { gen_defined_ivar(asm, opnd!(self_val), id, pushval) },
@@ -1529,9 +1529,71 @@ fn gen_hash_aset(jit: &mut JITState, asm: &mut Assembler, function: &Function, h
     asm_ccall!(asm, rb_hash_aset, hash, key, val);
 }
 
-fn gen_array_push(asm: &mut Assembler, array: Opnd, val: Opnd, state: &FrameState) {
+fn gen_array_push(jit: &mut JITState, asm: &mut Assembler, array: Opnd, val: Opnd, val_type: Type, state: &FrameState) {
+    let hir_block_id = asm.current_block().hir_block_id;
+    let rpo_idx = asm.current_block().rpo_index;
+    let embed_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let wb_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let slow_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let done_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let edge = |target| Target::Block(Box::new(lir::BranchEdge { target, args: vec![] }));
+
+    asm_comment!(asm, "Array#push fast path");
+    let array = asm.load_mem(array);
+    let flags = asm.load(Opnd::mem(VALUE_BITS, array, RUBY_OFFSET_RBASIC_FLAGS));
+    let slow_flags = u64::try_from(RUBY_FL_FREEZE | RUBY_ELTS_SHARED).unwrap() | u64::from(RUBY_RARRAY_SHARED_ROOT_FLAG);
+    asm.test(flags, Opnd::UImm(slow_flags));
+    asm.jnz(jit, edge(slow_block));
+    asm.test(flags, Opnd::UImm(u64::from(RARRAY_EMBED_FLAG)));
+    asm.jnz(jit, edge(embed_block));
+
+    // Heap array: store element when len < capa.
+    let len = asm.load(Opnd::mem(VALUE_BITS, array, RUBY_OFFSET_RARRAY_AS_HEAP_LEN));
+    let capa_offset = i32::try_from(RUBY_OFFSET_RARRAY_AS_HEAP_AUX_CAPA).unwrap();
+    let capa = asm.load(Opnd::mem(VALUE_BITS, array, capa_offset));
+    asm.cmp(len, capa);
+    asm.jge(jit, edge(slow_block));
+    let ptr = asm.load(Opnd::mem(VALUE_BITS, array, RUBY_OFFSET_RARRAY_AS_HEAP_PTR));
+    let byte_off = asm.lshift(len, Opnd::UImm(u64::from(SIZEOF_VALUE.trailing_zeros())));
+    let dst = asm.add(ptr, byte_off);
+    asm.store(Opnd::mem(VALUE_BITS, dst, 0), val);
+    let new_len = asm.add(len, Opnd::UImm(1));
+    asm.store(Opnd::mem(VALUE_BITS, array, RUBY_OFFSET_RARRAY_AS_HEAP_LEN), new_len);
+    asm.jmp(edge(wb_block));
+
+    // Embedded array: capacity is encoded in the shape_id bits of flags (lower bound when saturated).
+    asm.set_current_block(embed_block);
+    let label = jit.get_label(asm, embed_block, hir_block_id);
+    asm.write_label(label);
+    let embed_len = asm.and(flags, Opnd::UImm(u64::from(RARRAY_EMBED_LEN_MASK)));
+    let embed_len = asm.rshift(embed_len, Opnd::UImm(u64::from(RARRAY_EMBED_LEN_SHIFT)));
+    let embed_capa = asm.rshift(flags, Opnd::UImm(u64::from(RUBY_RARRAY_EMBED_CAPA_SHIFT)));
+    let embed_capa = asm.and(embed_capa, Opnd::UImm(u64::from(RUBY_RARRAY_EMBED_CAPA_MASK)));
+    asm.cmp(embed_len, embed_capa);
+    asm.jge(jit, edge(slow_block));
+    let byte_off = asm.lshift(embed_len, Opnd::UImm(u64::from(SIZEOF_VALUE.trailing_zeros())));
+    let dst = asm.add(array, byte_off);
+    asm.store(Opnd::mem(VALUE_BITS, dst, RUBY_OFFSET_RARRAY_AS_ARY), val);
+    let new_flags = asm.add(flags, Opnd::UImm(1u64 << RARRAY_EMBED_LEN_SHIFT));
+    asm.store(Opnd::mem(VALUE_BITS, array, RUBY_OFFSET_RBASIC_FLAGS), new_flags);
+    asm.jmp(edge(wb_block));
+
+    asm.set_current_block(wb_block);
+    let label = jit.get_label(asm, wb_block, hir_block_id);
+    asm.write_label(label);
+    gen_write_barrier(jit, asm, array, val, val_type);
+    asm.jmp(edge(done_block));
+
+    asm.set_current_block(slow_block);
+    let label = jit.get_label(asm, slow_block, hir_block_id);
+    asm.write_label(label);
     gen_prepare_leaf_call_with_gc(asm, state);
     asm_ccall!(asm, rb_ary_push, array, val);
+    asm.jmp(edge(done_block));
+
+    asm.set_current_block(done_block);
+    let label = jit.get_label(asm, done_block, hir_block_id);
+    asm.write_label(label);
 }
 
 fn gen_to_new_array(jit: &mut JITState, asm: &mut Assembler, function: &Function, val: Opnd, state: &FrameState) -> lir::Opnd {

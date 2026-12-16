@@ -2700,17 +2700,17 @@ mod hir_opt_tests {
           PatchPoint NoSingletonClass(C@0x1008)
           PatchPoint MethodRedefined(C@0x1008, fun_new_map@0x1010, cme:0x1018)
           v25:ArraySubclass[class_exact:C] = GuardType v10, ArraySubclass[class_exact:C] recompile
-          v157:NilClass = Const Value(nil)
-          v158:NilClass = Const Value(nil)
+          v153:NilClass = Const Value(nil)
+          v154:NilClass = Const Value(nil)
           PushInlineFrame :fun_new_map, v25 (0x1040), num_args=0, block=0x1060
           v67:Fixnum[0] = Const Value(0)
           v71:CPtr = LoadSP
           StoreField v71, :i@0x1080, v67
-          StoreField v71, :result@0x1081, v157
-          StoreField v71, :value@0x1000, v158
+          StoreField v71, :result@0x1081, v153
+          StoreField v71, :value@0x1000, v154
           v76:BasicObject = InvokeBuiltin ary_sized_alloc, v25
           PatchPoint NoEPEscape(map)
-          Jump bb10(v67, v158)
+          Jump bb10(v67, v154)
         bb10(v93:Fixnum, v95:BasicObject):
           v99:CInt64 = ArrayLength v25
           v100:Fixnum = BoxFixnum v99
@@ -2726,15 +2726,12 @@ mod hir_opt_tests {
           v124:CInt64 = UnboxFixnum v93
           v125:BasicObject = ArrayAref v25, v124
           PatchPoint NoEPEscape(map)
-          v139:CPtr = LoadSP
-          StoreField v139, :i@0x1080, v93
-          StoreField v139, :result@0x1081, v76
-          StoreField v139, :value@0x1000, v125
-          v144:BasicObject = InvokeBuiltin rb_jit_ary_push, v25, v76, v125
+          v139:Array = GuardType v76, Array recompile
+          ArrayPush v139, v125
           PatchPoint NoEPEscape(map)
-          v150:Fixnum[1] = Const Value(1)
-          v151:Fixnum = FixnumAdd v93, v150
-          Jump bb10(v151, v125)
+          v146:Fixnum[1] = Const Value(1)
+          v147:Fixnum = FixnumAdd v93, v146
+          Jump bb10(v147, v125)
         ");
     }
 
@@ -13712,17 +13709,17 @@ mod hir_opt_tests {
           v11:ArrayExact = ArrayDup v10
           PatchPoint NoSingletonClass(Array@0x1008)
           PatchPoint MethodRedefined(Array@0x1008, map@0x1010, cme:0x1018)
-          v153:NilClass = Const Value(nil)
-          v154:NilClass = Const Value(nil)
+          v149:NilClass = Const Value(nil)
+          v150:NilClass = Const Value(nil)
           PushInlineFrame :map, v11 (0x1040), num_args=0, block=0x1060
           v63:Fixnum[0] = Const Value(0)
           v67:CPtr = LoadSP
           StoreField v67, :i@0x1080, v63
-          StoreField v67, :result@0x1081, v153
-          StoreField v67, :value@0x1082, v154
+          StoreField v67, :result@0x1081, v149
+          StoreField v67, :value@0x1082, v150
           v72:BasicObject = InvokeBuiltin ary_sized_alloc, v11
           PatchPoint NoEPEscape(map)
-          Jump bb10(v63, v154)
+          Jump bb10(v63, v150)
         bb10(v89:Fixnum, v91:NilClass|Fixnum):
           v95:CInt64 = ArrayLength v11
           v96:Fixnum = BoxFixnum v95
@@ -13741,22 +13738,19 @@ mod hir_opt_tests {
           v126:CInt64 = LoadField v125, :VM_ENV_DATA_INDEX_SPECVAL@0x1083
           v127:CInt64[-4] = Const CInt64(-4)
           v128:CInt64 = IntAnd v126, v127
-          v174:BasicObject = LoadField v128, :captured_self@0x1084
-          PushInlineFrame <block>, v174 (0x1060), captured=v128, num_args=1
-          v167:Fixnum[2] = Const Value(2)
+          v170:BasicObject = LoadField v128, :captured_self@0x1084
+          PushInlineFrame <block>, v170 (0x1060), captured=v128, num_args=1
+          v163:Fixnum[2] = Const Value(2)
           PatchPoint MethodRedefined(Integer@0x1088, *@0x1090, cme:0x1098)
-          v181:Fixnum = GuardType v121, Fixnum recompile
-          v182:Fixnum = FixnumMult v181, v167
+          v177:Fixnum = GuardType v121, Fixnum recompile
+          v178:Fixnum = FixnumMult v177, v163
           PopInlineFrame
-          v135:CPtr = LoadSP
-          StoreField v135, :i@0x1080, v89
-          StoreField v135, :result@0x1081, v72
-          StoreField v135, :value@0x1082, v182
-          v140:BasicObject = InvokeBuiltin rb_jit_ary_push, v11, v72, v182
+          v135:Array = GuardType v72, Array recompile
+          ArrayPush v135, v178
           PatchPoint NoEPEscape(map)
-          v146:Fixnum[1] = Const Value(1)
-          v147:Fixnum = FixnumAdd v89, v146
-          Jump bb10(v147, v182)
+          v142:Fixnum[1] = Const Value(1)
+          v143:Fixnum = FixnumAdd v89, v142
+          Jump bb10(v143, v178)
         ");
     }
 
@@ -14041,14 +14035,14 @@ mod hir_opt_tests {
           v60:NilClass = GuardBitEquals v16, Value(nil) recompile
           PatchPoint NoSingletonClass(Array@0x1010)
           PatchPoint MethodRedefined(Array@0x1010, map@0x1018, cme:0x1020)
-          v202:NilClass = Const Value(nil)
-          v203:NilClass = Const Value(nil)
-          v204:NilClass = Const Value(nil)
+          v198:NilClass = Const Value(nil)
+          v199:NilClass = Const Value(nil)
+          v200:NilClass = Const Value(nil)
           PushInlineFrame :map, v14 (0x1048), num_args=0
           v90:CPtr = LoadSP
-          StoreField v90, :i@0x1068, v202
-          StoreField v90, :result@0x1069, v203
-          StoreField v90, :value@0x1000, v204
+          StoreField v90, :i@0x1068, v198
+          StoreField v90, :result@0x1069, v199
+          StoreField v90, :value@0x1000, v200
           v95:BasicObject = InvokeBuiltin <inline_expr>, v14
           PatchPoint NoEPEscape(map)
           PopInlineFrame
@@ -29734,6 +29728,18 @@ mod hir_opt_tests {
           CheckInterrupts
           Return v96
         ");
+    }
+
+    #[test]
+    fn test_lower_rb_jit_ary_push_to_array_push() {
+        eval("
+            def test(a) = a.select { |x| x > 1 }
+            test([1, 2]); test([1, 2])
+        ");
+        let result = hir_string_with_inlining("test");
+
+        assert!(result.contains("ArrayPush "), "{result}");
+        assert!(!result.contains("rb_jit_ary_push"), "{result}");
     }
 
     #[test]

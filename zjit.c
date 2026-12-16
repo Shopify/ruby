@@ -2,6 +2,7 @@
 #include "internal/sanitizers.h"
 #include "internal/string.h"
 #include "internal/hash.h"
+#include "internal/array.h"
 #include "internal/variable.h"
 #include "internal/compile.h"
 #include "internal/class.h"
@@ -36,6 +37,9 @@
 // This build config impacts the pointer tagging scheme and we only want to
 // support one scheme for simplicity.
 STATIC_ASSERT(pointer_tagging_scheme, USE_FLONUM);
+STATIC_ASSERT(rarray_embed_capa_in_flags,
+    !RBASIC_SHAPE_ID_FIELD &&
+    offsetof(struct RArray, as.ary) == sizeof(struct RBasic));
 
 // ZJIT's hand-written control frame size doesn't include bp_check, so ZJIT would get the size of
 // a control frame wrong in a build that has it.
@@ -45,6 +49,10 @@ STATIC_ASSERT(pointer_tagging_scheme, USE_FLONUM);
 
 enum zjit_struct_offsets {
     RUBY_OFFSET_THREAD_RACTOR = offsetof(rb_thread_t, ractor),
+    RUBY_OFFSET_RARRAY_AS_HEAP_AUX_CAPA = offsetof(struct RArray, as.heap.aux.capa),
+    RUBY_RARRAY_SHARED_ROOT_FLAG = RARRAY_SHARED_ROOT_FLAG,
+    RUBY_RARRAY_EMBED_CAPA_SHIFT = SHAPE_FLAG_SHIFT + SHAPE_ID_CAPACITY_OFFSET,
+    RUBY_RARRAY_EMBED_CAPA_MASK = SHAPE_ID_CAPACITY_MAX,
 };
 
 // Struct offsets that cannot be constants in the checked-in bindgen output

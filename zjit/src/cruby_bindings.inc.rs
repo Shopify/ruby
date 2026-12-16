@@ -2101,6 +2101,10 @@ pub type rb_iseq_callback = ::std::option::Option<
     unsafe extern "C" fn(arg1: *const rb_iseq_t, arg2: *mut ::std::os::raw::c_void),
 >;
 pub const RUBY_OFFSET_THREAD_RACTOR: zjit_struct_offsets = 24;
+pub const RUBY_OFFSET_RARRAY_AS_HEAP_AUX_CAPA: zjit_struct_offsets = 24;
+pub const RUBY_RARRAY_SHARED_ROOT_FLAG: zjit_struct_offsets = 16777216;
+pub const RUBY_RARRAY_EMBED_CAPA_SHIFT: zjit_struct_offsets = 51;
+pub const RUBY_RARRAY_EMBED_CAPA_MASK: zjit_struct_offsets = 127;
 pub type zjit_struct_offsets = u32;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]

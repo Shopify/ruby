@@ -5369,6 +5369,16 @@ impl Function {
         let Insn::InvokeBuiltin { bf, recv, ref args, state, leaf, .. } = insn else {
             panic!("try_inline_invoke_builtin called with non-InvokeBuiltin instruction");
         };
+        // Lower internal array.rb's rb_jit_ary_push(self, ary, val) to ArrayPush so
+        // Array#map / Array#select use the inline ArrayPush fast path too.
+        if let &[_self, array, val] = args.as_slice() {
+            let name = unsafe { (*bf).name };
+            if !name.is_null() && unsafe { CStr::from_ptr(name) }.to_bytes() == b"rb_jit_ary_push" {
+                let array = self.coerce_to(block, array, types::Array, state);
+                self.push_insn(block, Insn::ArrayPush { array, val, state });
+                return val;
+            }
+        }
         let props = ZJITState::get_method_annotations().get_builtin_properties(bf).unwrap_or_default();
         // Try inlining the cfunc into HIR
         let tmp_block = self.new_block(u32::MAX);
