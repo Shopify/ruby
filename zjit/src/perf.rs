@@ -32,8 +32,13 @@ pub(crate) fn register_current_code_range(cb: &CodeBlock, symbol_name: &str, sta
 
 /// Register an ISEQ code range when ISEQ perf output is enabled.
 pub(crate) fn register_current_iseq_range(cb: &CodeBlock, iseq: IseqPtr, start: CodePtr) {
+    register_iseq_range(cb, iseq, start, cb.get_write_ptr());
+}
+
+/// Register an explicit ISEQ code range `[start, end)` when ISEQ perf output is enabled.
+pub(crate) fn register_iseq_range(cb: &CodeBlock, iseq: IseqPtr, start: CodePtr, end: CodePtr) {
     if get_option!(perf) == Some(PerfMap::ISEQ) {
-        register_range(cb, iseq_get_location(iseq, 0), start, cb.get_write_ptr());
+        register_range(cb, iseq_get_location(iseq, 0), start, end);
     }
 }
 

@@ -32,6 +32,12 @@ pub struct VirtualMemory<A: Allocator> {
     /// [Self::region_start].
     mapped_region_bytes: usize,
 
+    /// Page-aligned offset of the cold outlined code region, or 0 for a single region.
+    cold_start_offset: usize,
+
+    /// Mapped bytes in the cold outlined code region starting at `cold_start_offset`.
+    mapped_cold_bytes: usize,
+
     /// Keep track of the address of the last written to page.
     /// Used for changing protection to implement W^X.
     current_write_page: Option<usize>,
@@ -123,6 +129,21 @@ impl VirtualMem {
         Self::new(sys::SystemAllocator {}, page_size, NonNull::new(virt_block).unwrap(), exec_mem_bytes)
     }
 
+    /// Allocate a VirtualMem split 1/2:1/2 into hot and cold regions within one allocation.
+    /// Disables splitting on ARM64 above 128 MiB so cross-region `b` stays in range (default 48 MiB unaffected).
+    pub fn alloc_with_cold_split(exec_mem_bytes: usize) -> Self {
+        let mut mem = Self::alloc(exec_mem_bytes);
+        if cfg!(target_arch = "aarch64") && exec_mem_bytes > 128 * 1024 * 1024 {
+            return mem;
+        }
+        let page_size = mem.page_size_bytes;
+        let split = ((exec_mem_bytes / 2) / page_size) * page_size;
+        if split >= page_size && exec_mem_bytes.saturating_sub(split) >= 2 * page_size {
+            mem.cold_start_offset = split;
+        }
+        mem
+    }
+
     /// Reserve `size` bytes of address space below `INT32_MAX` for JITFrame
     pub fn alloc_low(size: usize) -> Option<Self> {
         let virt_block = unsafe { rb_zjit_reserve_low_addr_space(size) } as *mut u8;
@@ -148,6 +169,8 @@ impl<A: Allocator> VirtualMemory<A> {
             region_size_bytes,
             page_size_bytes,
             mapped_region_bytes: 0,
+            cold_start_offset: 0,
+            mapped_cold_bytes: 0,
             current_write_page: None,
             allocator,
         }
@@ -169,7 +192,22 @@ impl<A: Allocator> VirtualMemory<A> {
 
     /// Size of the region in bytes that we have allocated physical memory for.
     pub fn mapped_region_size(&self) -> usize {
-        self.mapped_region_bytes
+        self.mapped_region_bytes + self.mapped_cold_bytes
+    }
+
+    /// Page-aligned offset where the cold outlined code region begins, if enabled.
+    pub fn cold_start_offset(&self) -> Option<usize> {
+        (self.cold_start_offset > 0).then_some(self.cold_start_offset)
+    }
+
+    /// Return `(base, limit, mapped_bytes)` for whichever hot/cold sub-region owns `offset`.
+    fn subregion_bounds(&self, offset: usize) -> (usize, usize, usize) {
+        if self.cold_start_offset > 0 && offset >= self.cold_start_offset {
+            (self.cold_start_offset, self.region_size_bytes, self.mapped_cold_bytes)
+        } else {
+            let limit = if self.cold_start_offset > 0 { self.cold_start_offset } else { self.region_size_bytes };
+            (0, limit, self.mapped_region_bytes)
+        }
     }
 
     /// Size of the region in bytes where writes could be attempted.
@@ -194,14 +232,22 @@ impl<A: Allocator> VirtualMemory<A> {
         } else {
             // Switching to a different and potentially new page
             let start = self.region_start.as_ptr();
-            let mapped_region_end = start.wrapping_add(self.mapped_region_bytes);
-            let whole_region_end = start.wrapping_add(self.region_size_bytes);
+            let offset = usize::try_from(write_ptr.as_offset()).unwrap();
+            let (sub_base, sub_limit, sub_mapped) = self.subregion_bounds(offset);
+            let sub_start = start.wrapping_add(sub_base);
+            let mapped_region_end = sub_start.wrapping_add(sub_mapped);
+            let sub_end = start.wrapping_add(sub_limit);
             let alloc = &mut self.allocator;
-            let required_region_bytes = page_addr + page_size - start as usize;
+            let required_offset_end = page_addr + page_size - start as usize;
+            let fits_limit = if sub_limit == self.region_size_bytes {
+                required_offset_end < sub_limit
+            } else {
+                required_offset_end <= sub_limit
+            };
 
-            assert!((start..=whole_region_end).contains(&mapped_region_end));
+            assert!((sub_start..=sub_end).contains(&mapped_region_end));
 
-            if (start..mapped_region_end).contains(&raw) {
+            if (sub_start..mapped_region_end).contains(&raw) {
                 // Writing to a previously written to page.
                 // Need to make page writable, but no need to fill.
                 let page_size: u32 = page_size.try_into().unwrap();
@@ -210,7 +256,7 @@ impl<A: Allocator> VirtualMemory<A> {
                 }
 
                 self.current_write_page = Some(page_addr);
-            } else if (start..whole_region_end).contains(&raw) && required_region_bytes < self.region_size_bytes {
+            } else if (sub_start..sub_end).contains(&raw) && fits_limit {
                 // Writing to a brand new page
                 let mapped_region_end_addr = mapped_region_end as usize;
                 let alloc_size = page_addr - mapped_region_end_addr + page_size;
@@ -240,7 +286,11 @@ impl<A: Allocator> VirtualMemory<A> {
                         unreachable!("unknown arch");
                     }
                 }
-                self.mapped_region_bytes += alloc_size;
+                if sub_base > 0 {
+                    self.mapped_cold_bytes += alloc_size;
+                } else {
+                    self.mapped_region_bytes += alloc_size;
+                }
 
                 self.current_write_page = Some(page_addr);
             } else {
@@ -268,6 +318,13 @@ impl<A: Allocator> VirtualMemory<A> {
                 panic!("Cannot make JIT memory region writable");
             }
         }
+        if self.mapped_cold_bytes > 0 {
+            let cold_ptr = region_start.as_ptr().wrapping_add(self.cold_start_offset);
+            let mapped_cold_bytes: u32 = self.mapped_cold_bytes.try_into().unwrap();
+            if !self.allocator.mark_writable(cold_ptr, mapped_cold_bytes) {
+                panic!("Cannot make JIT cold memory region writable");
+            }
+        }
     }
 
     /// Make all the code in the region executable. Call this at the end of a write session.
@@ -280,16 +337,23 @@ impl<A: Allocator> VirtualMemory<A> {
 
         // Make mapped region executable
         self.allocator.mark_executable(region_start.as_ptr(), mapped_region_bytes);
+        if self.mapped_cold_bytes > 0 {
+            let cold_ptr = region_start.as_ptr().wrapping_add(self.cold_start_offset);
+            let mapped_cold_bytes: u32 = self.mapped_cold_bytes.try_into().unwrap();
+            self.allocator.mark_executable(cold_ptr, mapped_cold_bytes);
+        }
     }
 
     /// Free a range of bytes. start_ptr must be memory page-aligned.
     pub fn free_bytes(&mut self, start_ptr: CodePtr, size: u32) {
         assert_eq!(start_ptr.raw_ptr(self) as usize % self.page_size_bytes, 0);
 
-        // Bounds check the request. We should only free memory we manage.
-        let mapped_region = self.start_ptr().raw_ptr(self)..self.mapped_end_ptr().raw_ptr(self);
-        let virtual_region = self.start_ptr().raw_ptr(self)..self.virtual_end_ptr().raw_ptr(self);
-        let last_byte_to_free = start_ptr.add_bytes(size.saturating_sub(1) as usize).raw_ptr(self);
+        let offset = usize::try_from(start_ptr.as_offset()).unwrap();
+        let (sub_base, sub_limit, sub_mapped) = self.subregion_bounds(offset);
+        let sub_start = self.start_ptr().add_bytes(sub_base);
+        let mapped_region = sub_start.raw_ptr(self)..sub_start.add_bytes(sub_mapped).raw_ptr(self);
+        let virtual_region = sub_start.raw_ptr(self)..self.start_ptr().add_bytes(sub_limit).raw_ptr(self);
+        let last_byte_to_free = start_ptr.add_bytes(usize::try_from(size.saturating_sub(1)).unwrap()).raw_ptr(self);
         assert!(mapped_region.contains(&start_ptr.raw_ptr(self)));
         // On platforms where code page size != memory page size (e.g. Linux), we often need
         // to free code pages that contain unmapped memory pages. When it happens on the last

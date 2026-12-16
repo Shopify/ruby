@@ -1139,6 +1139,10 @@ impl Assembler {
                     // from. The last patch point stays that, and the pad just gave it its room.
                     emit_pad_after_patch_point(cb, last_patch_point);
                 },
+                Insn::SwitchToOutlined => {
+                    cb.switch_to_outlined();
+                    last_patch_point = None;
+                },
 
                 // Atomically increment a counter at a given memory location
                 Insn::IncrCounter { mem, value } => {
@@ -1313,7 +1317,9 @@ impl Assembler {
             }
 
             let start_ptr = cb.get_write_ptr();
-            let gc_offsets = asm.x86_emit(cb).inspect_err(|_| cb.clear_labels())?;
+            let emit_result = asm.x86_emit(cb);
+            cb.end_outlined();
+            let gc_offsets = emit_result.inspect_err(|_| cb.clear_labels())?;
             assert!(!cb.has_dropped_bytes(), "emit should not drop bytes without error");
 
             cb.link_labels().or(Err(CompileError::LabelLinkingFailure))?;

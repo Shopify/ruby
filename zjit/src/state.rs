@@ -197,13 +197,13 @@ impl ZJITState {
             use std::rc::Rc;
             use std::cell::RefCell;
 
-            let mem_block = VirtualMem::alloc(get_option!(exec_mem_bytes));
+            let mem_block = VirtualMem::alloc_with_cold_split(get_option!(exec_mem_bytes));
             let mem_block = Rc::new(RefCell::new(mem_block));
 
             CodeBlock::new(mem_block.clone(), get_option_ref!(dump_disasm).is_some())
         };
 
-        let startup_start_pos = cb.get_write_pos();
+        let startup_start_pos = cb.total_code_bytes();
 
         let entry_trampoline = gen_entry_trampoline(&mut cb).unwrap().raw_ptr(&cb);
         let exit_trampoline = gen_exit_trampoline(&mut cb).unwrap();

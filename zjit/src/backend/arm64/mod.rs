@@ -960,7 +960,7 @@ impl Assembler {
 
         /// Emit a conditional jump instruction to a specific target. This is
         /// called when lowering any of the conditional jump instructions.
-        fn emit_conditional_jump<const CONDITION: u8>(asm: &Assembler, cb: &mut CodeBlock, target: Target) {
+        fn emit_conditional_jump<const CONDITION: u8>(asm: &Assembler, cb: &mut CodeBlock, target: Target, in_cold: bool, cold_labels: &[bool]) {
             fn generate_branch<const CONDITION: u8>(cb: &mut CodeBlock, dst_ptr: CodePtr) {
                 let dst_offset = dst_ptr.as_offset();
                 let src_offset = cb.get_write_ptr().as_offset();
@@ -1025,6 +1025,20 @@ impl Assembler {
                     unreachable!("Target::SideExit should have been compiled by compile_exits")
                 },
             };
+            if cb.has_outlined() && cold_labels.get(label.0).copied().unwrap_or(false) != in_cold {
+                // Cross-region jumps exceed b.cond's +/-1 MiB range; emit inverted b.cond + b (+/-128 MiB).
+                cb.label_ref(label, 8, |cb, src_addr, dst_addr| {
+                    let b_offset = (dst_addr - src_addr) / 4 + 1;
+                    if b_offset_fits_bits(b_offset) {
+                        bcond(cb, Condition::inverse(CONDITION), InstructionOffset::from_insns(2));
+                        b(cb, InstructionOffset::from_insns(i32::try_from(b_offset).unwrap()));
+                        Ok(())
+                    } else {
+                        Err(())
+                    }
+                });
+                return;
+            }
             // Try to use a single B.cond instruction
             cb.label_ref(label, 4, |cb, src_addr, dst_addr| {
                 // +1 since src_addr is after the instruction while A64
@@ -1150,6 +1164,20 @@ impl Assembler {
         let mut insn_idx: usize = 0;
         assert_eq!(self.basic_blocks.len(), 1, "Assembler should be linearized into a single block before arm64_emit");
         let insns = &self.basic_blocks[0].insns;
+        let mut cold_labels = vec![false; self.label_names.len()];
+        let mut scanning_cold = false;
+        for insn in insns {
+            match insn {
+                Insn::SwitchToOutlined => scanning_cold = true,
+                Insn::Label(target) if scanning_cold => {
+                    if let Some(slot) = cold_labels.get_mut(target.unwrap_label().0) {
+                        *slot = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut in_cold = false;
 
         while let Some(insn) = insns.get(insn_idx) {
             match insn {
@@ -1585,28 +1613,28 @@ impl Assembler {
                     };
                 },
                 Insn::Je(target) | Insn::Jz(target) => {
-                    emit_conditional_jump::<{Condition::EQ}>(self, cb, target.clone());
+                    emit_conditional_jump::<{Condition::EQ}>(self, cb, target.clone(), in_cold, &cold_labels);
                 },
                 Insn::Jne(target) | Insn::Jnz(target) | Insn::JoMul(target) => {
-                    emit_conditional_jump::<{Condition::NE}>(self, cb, target.clone());
+                    emit_conditional_jump::<{Condition::NE}>(self, cb, target.clone(), in_cold, &cold_labels);
                 },
                 Insn::Jl(target) => {
-                    emit_conditional_jump::<{Condition::LT}>(self, cb, target.clone());
+                    emit_conditional_jump::<{Condition::LT}>(self, cb, target.clone(), in_cold, &cold_labels);
                 },
                 Insn::Jg(target) => {
-                    emit_conditional_jump::<{Condition::GT}>(self, cb, target.clone());
+                    emit_conditional_jump::<{Condition::GT}>(self, cb, target.clone(), in_cold, &cold_labels);
                 },
                 Insn::Jge(target) => {
-                    emit_conditional_jump::<{Condition::GE}>(self, cb, target.clone());
+                    emit_conditional_jump::<{Condition::GE}>(self, cb, target.clone(), in_cold, &cold_labels);
                 },
                 Insn::Jbe(target) => {
-                    emit_conditional_jump::<{Condition::LS}>(self, cb, target.clone());
+                    emit_conditional_jump::<{Condition::LS}>(self, cb, target.clone(), in_cold, &cold_labels);
                 },
                 Insn::Jb(target) => {
-                    emit_conditional_jump::<{Condition::CC}>(self, cb, target.clone());
+                    emit_conditional_jump::<{Condition::CC}>(self, cb, target.clone(), in_cold, &cold_labels);
                 },
                 Insn::Jo(target) => {
-                    emit_conditional_jump::<{Condition::VS}>(self, cb, target.clone());
+                    emit_conditional_jump::<{Condition::VS}>(self, cb, target.clone(), in_cold, &cold_labels);
                 },
                 Insn::Joz(opnd, target) => {
                     emit_cmp_zero_jump(cb, opnd.into(), true, target.clone());
@@ -1627,6 +1655,11 @@ impl Assembler {
                     // A boundary is never patched, so it doesn't become a position to keep away
                     // from. The last patch point stays that, and the pad just gave it its room.
                     emit_pad_after_patch_point(cb, last_patch_point);
+                },
+                Insn::SwitchToOutlined => {
+                    cb.switch_to_outlined();
+                    in_cold = true;
+                    last_patch_point = None;
                 },
                 Insn::IncrCounter { mem, value } if cpu_has_lse() => {
                     // arm64_scratch_split put the addend in a register; see there.
@@ -1812,14 +1845,23 @@ impl Assembler {
             }
 
             let start_ptr = cb.get_write_ptr();
-            let gc_offsets = asm.arm64_emit(cb).inspect_err(|_| cb.clear_labels())?;
+            let cold_start_ptr = cb.get_outlined_ptr();
+            let emit_result = asm.arm64_emit(cb);
+            cb.end_outlined();
+            let cold_end_ptr = cb.get_outlined_ptr();
+            let gc_offsets = emit_result.inspect_err(|_| cb.clear_labels())?;
             assert!(!cb.has_dropped_bytes(), "emit should not drop bytes without error");
 
             cb.link_labels().or(Err(CompileError::LabelLinkingFailure))?;
 
             trace_compile_phase("invalidate_icache", || {
-                // Invalidate icache for newly written out region so we don't run stale code.
+                // Invalidate icache for newly written out hot and cold regions.
                 unsafe { rb_jit_icache_invalidate(start_ptr.raw_ptr(cb) as _, cb.get_write_ptr().raw_ptr(cb) as _) };
+                if let (Some(cs), Some(ce)) = (cold_start_ptr, cold_end_ptr) {
+                    if cs != ce {
+                        unsafe { rb_jit_icache_invalidate(cs.raw_ptr(cb) as _, ce.raw_ptr(cb) as _) };
+                    }
+                }
             });
 
             if crate::state::ZJITState::has_instance() {
@@ -3777,5 +3819,35 @@ mod tests {
         0x28: sub sp, sp, #0x48
         ");
         assert_snapshot!(cb.hexdump(), @"fd7bbfa9fd030091ffff3fd1ffff3fd1ffff3fd1ffff3fd1ffff3fd1ffff3fd1ffff3fd1ffff3fd1ff2301d1");
+    }
+
+    #[test]
+    fn test_cross_region_cond_jump_exceeding_1mib() {
+        crate::options::rb_zjit_prepare_options();
+        let virt_mem = crate::virtualmem::VirtualMem::alloc_with_cold_split(8 * 1024 * 1024);
+        let cold_start = virt_mem.cold_start_offset().unwrap();
+        assert!(cold_start > 1024 * 1024);
+        let mut cb = CodeBlock::new(std::rc::Rc::new(std::cell::RefCell::new(virt_mem)), false);
+        let mut asm = Assembler::new();
+        asm.new_block_without_id("test");
+        let cold_lbl = asm.new_label("cold_exit");
+        asm.push_insn(Insn::Je(cold_lbl.clone()));
+        asm.push_insn(Insn::SwitchToOutlined);
+        asm.write_label(cold_lbl);
+        asm.push_insn(Insn::Breakpoint);
+        let hot_start = cb.get_write_pos();
+        for name in &asm.label_names { cb.new_label(*name); }
+        asm.arm64_emit(&mut cb).unwrap();
+        cb.end_outlined();
+        assert_eq!(cb.get_write_pos() - hot_start, 8);
+        cb.link_labels().unwrap();
+        let bytes = unsafe { std::slice::from_raw_parts(cb.get_ptr(hot_start).raw_ptr(&cb), 8) };
+        let w0 = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let w1 = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        assert_eq!(w0, 0x5400_0040 | u32::from(Condition::NE));
+        assert_eq!(w1 >> 26, 0b000101);
+        let raw = i64::from(w1 & 0x03ff_ffff);
+        let imm26 = if raw & (1 << 25) != 0 { raw - (1 << 26) } else { raw };
+        assert_eq!(i64::try_from(hot_start + 4).unwrap() + imm26 * 4, i64::try_from(cold_start).unwrap());
     }
 }

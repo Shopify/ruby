@@ -405,7 +405,7 @@ fn gen_iseq(cb: &mut CodeBlock, iseq: IseqPtr, function: Option<&Function>) -> R
     // Compile the ISEQ. When function is None, this is a lazy compile
     // from a stub hit -- wrap in a trace event covering the full compile.
     let mut version = IseqVersion::new(iseq);
-    let start_pos = cb.get_write_pos();
+    let start_pos = cb.total_code_bytes();
     let code_ptrs = if function.is_none() {
         trace_compile_phase_with(|| iseq_get_location(iseq, 0), || gen_iseq_body(cb, iseq, version, function))
     } else {
@@ -442,10 +442,11 @@ pub fn trace_compile_size(cb: &CodeBlock, name: &'static str, start_pos: usize) 
 pub fn trace_compile_size_with<S: AsRef<str>>(cb: &CodeBlock, name: impl FnOnce() -> S, start_pos: usize) {
     if get_option!(trace_compiles, false) {
         if let Some(tracer) = ZJITState::get_tracer() {
-            let end_pos = cb.get_write_pos();
-            let size = end_pos.saturating_sub(start_pos) as u64;
-            tracer.write_compile_size(name().as_ref(), size, end_pos as u64);
-            tracer.write_code_size_counter(size, end_pos as u64);
+            let end_pos = cb.total_code_bytes();
+            let size = u64::try_from(end_pos.saturating_sub(start_pos)).unwrap();
+            let end_pos = u64::try_from(end_pos).unwrap();
+            tracer.write_compile_size(name().as_ref(), size, end_pos);
+            tracer.write_code_size_counter(size, end_pos);
         }
     }
 }
@@ -697,9 +698,15 @@ fn gen_function(cb: &mut CodeBlock, iseq: IseqPtr, version: IseqVersionRef, func
     });
 
     // Generate code if everything can be compiled
+    let cold_start = cb.get_outlined_ptr();
     let result = asm.compile(cb);
     if let Ok((start_ptr, _)) = result {
         perf::register_current_iseq_range(cb, iseq, start_ptr);
+        if let (Some(cs), Some(ce)) = (cold_start, cb.get_outlined_ptr()) {
+            if cs != ce {
+                perf::register_iseq_range(cb, iseq, cs, ce);
+            }
+        }
         if ZJITState::should_log_compiled_iseqs() {
             let iseq_name = iseq_get_location(iseq, 0);
             ZJITState::log_compile(iseq_name);

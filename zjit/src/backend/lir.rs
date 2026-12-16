@@ -968,6 +968,9 @@ pub enum Insn {
     /// case.
     BoundaryPad,
 
+    // Switch machine code emission into the cold outlined region (idempotent).
+    SwitchToOutlined,
+
     // Mark a position in the generated code
     PosMarker(PosMarkerFn),
 
@@ -1052,6 +1055,7 @@ macro_rules! for_each_operand_impl {
 
             Insn::BakeString(_) |
             Insn::BoundaryPad |
+            Insn::SwitchToOutlined |
             Insn::Breakpoint | Insn::Abort |
             Insn::Comment(_) |
             Insn::CPop { .. } |
@@ -1197,6 +1201,7 @@ impl Insn {
             Insn::And { .. } => "And",
             Insn::BakeString(_) => "BakeString",
             Insn::BoundaryPad => "BoundaryPad",
+            Insn::SwitchToOutlined => "SwitchToOutlined",
             Insn::Breakpoint => "Breakpoint",
             Insn::Abort => "Abort",
             Insn::ByteSwap { .. } => "ByteSwap",
@@ -2965,14 +2970,18 @@ impl Assembler
     /// Can fail due to lack of code memory and inopportune code placement, among other reasons.
     pub fn compile(self, cb: &mut CodeBlock) -> Result<(CodePtr, Vec<CodePtr>), CompileError> {
         #[cfg(feature = "disasm")]
-        let start_addr = cb.get_write_ptr();
+        let (start_addr, cold_start) = (cb.get_write_ptr(), cb.get_outlined_ptr());
         let alloc_regs = Self::get_alloc_regs();
         let ret = self.compile_with_regs(cb, alloc_regs);
 
         #[cfg(feature = "disasm")]
         if let Some(dump_disasm) = crate::options::get_option_ref!(dump_disasm).filter(|_| ret.is_ok()) {
-            let end_addr = cb.get_write_ptr();
-            crate::disasm::dump_disasm_addr_range(cb, start_addr, end_addr, dump_disasm);
+            crate::disasm::dump_disasm_addr_range(cb, start_addr, cb.get_write_ptr(), dump_disasm);
+            if let (Some(cs), Some(ce)) = (cold_start, cb.get_outlined_ptr()) {
+                if cs != ce {
+                    crate::disasm::dump_disasm_addr_range(cb, cs, ce, dump_disasm);
+                }
+            }
         }
         ret
     }
@@ -3117,6 +3126,10 @@ impl Assembler
             }
         }
 
+        if targets.is_empty() {
+            return vec![];
+        }
+
         // Create a dedicated block for exit code. This block is not part of the
         // CFG (DUMMY_RPO_INDEX), so it won't be included in block_order() or
         // linearize_instructions(). Its instructions are returned to the caller
@@ -3124,20 +3137,26 @@ impl Assembler
         let saved_block = self.current_block_id;
         let exit_block = self.new_block_without_id("side_exits");
 
+        // Pad any trailing hot patch point before switching to the outlined cold region.
+        let pad_range = perf::symbol_range_start(self, "BoundaryPad");
+        self.push_insn(Insn::BoundaryPad);
+        if let Some(pad_range) = pad_range {
+            perf::symbol_range_end(self, &pad_range);
+        }
+        self.push_insn(Insn::SwitchToOutlined);
+
         // Map from SideExit to compiled Label. This table is used to deduplicate side exit code.
         let mut compiled_exits: HashMap<SideExit, Label> = HashMap::with_capacity(targets.len());
 
-        // Start a new perf range for side exits.
+        // Start a new perf range for side exits inside the cold region.
         let symbol_range = perf::symbol_range_start(self, "side exit");
 
         // Mark the start of side-exit code so we can measure its size
-        if !targets.is_empty() {
-            self.pos_marker(move |start_pos, cb| {
-                let end_pos = cb.get_write_ptr();
-                let size = end_pos.as_offset() - start_pos.as_offset();
-                crate::stats::incr_counter_by(crate::stats::Counter::side_exit_size_bytes, size as u64);
-            });
-        }
+        self.pos_marker(move |start_pos, cb| {
+            let end_pos = cb.get_write_ptr();
+            let size = end_pos.as_offset() - start_pos.as_offset();
+            crate::stats::incr_counter_by(crate::stats::Counter::side_exit_size_bytes, u64::try_from(size).unwrap());
+        });
 
         // Measure time spent compiling side-exit LIR
         let side_exit_start = std::time::Instant::now();

@@ -3741,6 +3741,35 @@ fn test_nested_throw_multiframe_unwind_ensure_tracepoint_and_bounds() {
 }
 
 #[test]
+fn test_outlined_side_exits_patchpoint_and_gc_compaction() {
+    with_rubyvm(|| {
+        crate::options::enable_zjit_stats();
+        set_call_threshold(2);
+        eval("
+            OUTLINE_VAL = +'baked'
+            def outline_target(x) = x + 1
+            def outline_caller(x) = [outline_target(x), OUTLINE_VAL]
+            2.times { outline_caller(1) }
+        ");
+        let cb = crate::state::ZJITState::get_code_block();
+        let cold_start = cb.get_outlined_ptr().unwrap();
+        assert!(cold_start.as_offset() > cb.get_write_ptr().as_offset());
+        assert!(crate::state::ZJITState::get_counters().side_exit_size_bytes > 0);
+        assert_snapshot!(
+            assert_compiles_allowing_exits("
+                a = outline_caller(2)
+                GC.compact
+                b = outline_caller('s') rescue :exit_ok
+                def outline_target(x) = x * 10
+                c = outline_caller(3)
+                [a, b, c]
+            "),
+            @r#"[[3, "baked"], :exit_ok, [30, "baked"]]"#
+        );
+    });
+}
+
+#[test]
 fn test_send_req_kwreq() {
     assert_snapshot!(inspect("
         def test(a, c:) = [a, c]
