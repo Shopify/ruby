@@ -3609,6 +3609,80 @@ fn test_array_push_inline_fast_path() {
 }
 
 #[test]
+fn test_nested_yield_direct_dispatch_ep_escape_gc_and_throw() {
+    with_inlining(|| {
+        crate::options::enable_zjit_stats();
+        eval("
+            def ny_one(a) = a.each { |x| $ny_b = binding if $ny_esc; yield x }
+            def ny_two(a, b) = a.each { |x| b.each { |y| yield(x + y) } }
+            def ny_with_ensure(a, log)
+              a.each do |x|
+                begin
+                  yield x
+                ensure
+                  log << x
+                end
+              end
+            end
+            def ny_make_bm(mod)
+              mod.define_method(:ny_bm) { |a| s = 0; a.each { |x| s += yield(x) }; s }
+            end
+            class NyBmRun; end
+            ny_make_bm(NyBmRun) { |v| v * 3 }
+            $ny_bm_run = NyBmRun.new
+            def ny_sum1(a) = (s = 0; ny_one(a) { |v| s += v }; s)
+            def ny_sum2(a, b) = (s = 0; ny_two(a, b) { |v| s += v }; s)
+            def ny_break(a, log) = ny_with_ensure(a, log) { |v| break v * 10 if v == 2 }
+            def ny_return(a, log) = (ny_with_ensure(a, log) { |v| return v * 100 if v == 2 }; :fall)
+            def ny_bm_call(a) = $ny_bm_run.ny_bm(a) { |v| v * 1000 }
+            $ny_esc = false
+            2.times do
+              ny_sum1([1, 2]); ny_sum2([1, 2], [10, 20])
+              ny_break([1, 2, 3], []); ny_return([1, 2, 3], []); ny_bm_call([1, 2])
+            end
+        ");
+        let counters = crate::state::ZJITState::get_counters();
+        let fb_before = counters.send_fallback_invokeblock_not_specialized;
+        let inline_before = counters.inline_block_optimized_send_count;
+        assert_snapshot!(assert_compiles("[ny_sum1([1, 2, 3]), ny_sum2([1, 2], [10, 20])]"), @"[6, 66]");
+        assert_eq!(counters.send_fallback_invokeblock_not_specialized, fb_before);
+        assert!(counters.inline_block_optimized_send_count > inline_before);
+        assert_snapshot!(
+            assert_compiles_allowing_exits("
+                GC.compact
+                $ny_esc = true
+                esc1 = ny_sum1([4, 5])
+                $ny_esc = false
+                esc2 = ny_sum1([6, 7])
+                b_log = []; b_res = ny_break([1, 2, 3], b_log)
+                r_log = []; r_res = ny_return([1, 2, 3], r_log)
+                ev = []
+                tp = TracePoint.new(:return, :b_return) { |t| ev << [t.event, t.method_id] if t.method_id == :ny_return }
+                tp.enable; tp_res = ny_return([1, 2, 3], []); tp.disable
+                [esc1, esc2, b_res, b_log, r_res, r_log, tp_res, ev.include?([:return, :ny_return]), ny_bm_call([3, 4])]
+            "),
+            @"[9, 13, 20, [1, 2], 200, [1, 2], 200, true, 21]"
+        );
+    });
+}
+
+#[test]
+fn test_nested_yield_prior_ep_escape_rejected_safely() {
+    with_inlining(|| {
+        set_call_threshold(4);
+        eval("
+            def ny_pre_esc(a, esc) = a.each { |x| binding if esc; yield x }
+            def ny_call_pre(a, esc) = (s = 0; ny_pre_esc(a, esc) { |v| s += v }; s)
+            ny_call_pre([1, 2], true)
+        ");
+        assert_snapshot!(
+            assert_compiles_allowing_exits("(0..5).map { |i| ny_call_pre([i, i + 1], i.even?) }"),
+            @"[1, 3, 5, 7, 9, 11]"
+        );
+    });
+}
+
+#[test]
 fn test_send_req_kwreq() {
     assert_snapshot!(inspect("
         def test(a, c:) = [a, c]

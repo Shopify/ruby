@@ -29743,6 +29743,50 @@ mod hir_opt_tests {
     }
 
     #[test]
+    fn test_nested_yield_direct_dispatch_at_level_gt_zero() {
+        eval("
+            def ny_mid(a) = a.each { |x| yield x }
+            def ny_outer_direct(a) = (s = 0; ny_mid(a) { |v| s += v }; s)
+            def ny_outer_big(a) = (s = 0; ny_mid(a) { |v| s += v; s += v; s += v; s += v; s += v; s += v; s += v; s += v }; s)
+            def ny_outer_break(a) = ny_mid(a) { |v| break v if v > 1 }
+            def ny_make_bm(mod)
+              mod.define_method(:ny_bmethod) { |a| a.each { |x| yield x } }
+            end
+            class NyBm; end
+            ny_make_bm(NyBm) { |v| v + 1 }
+            def ny_outer_bmethod(o, a) = o.ny_bmethod(a) { |v| v + 100 }
+            def ny_pass_proc(a, p) = ny_mid(a, &p)
+            $ny_bm_obj = NyBm.new
+            $ny_proc = proc { |v| v + 1 }
+            2.times do
+              ny_outer_direct([1, 2])
+              ny_outer_big([1, 2])
+              ny_outer_break([1, 2])
+              ny_outer_bmethod($ny_bm_obj, [1, 2])
+              ny_pass_proc([1, 2], $ny_proc)
+            end
+        ");
+        let direct = hir_string_with_inlining("ny_outer_direct");
+        assert!(direct.contains("PatchPoint NoEPEscape(ny_mid)"), "{direct}");
+        assert!(!direct.contains("= InvokeBlock "), "{direct}");
+
+        let big = hir_string_with_inlining("ny_outer_big");
+        assert!(big.contains("PatchPoint NoEPEscape(ny_mid)"), "{big}");
+        assert!(big.contains("InvokeBlockIseqDirect"), "{big}");
+        assert!(!big.contains("= InvokeBlock "), "{big}");
+
+        let brk = hir_string_with_inlining("ny_outer_break");
+        assert!(brk.contains("PatchPoint NoEPEscape(ny_mid)") && brk.contains("Throw TAG_BREAK"), "{brk}");
+        assert!(!brk.contains("= InvokeBlock "), "{brk}");
+
+        let bmeth = hir_string_with_inlining("ny_outer_bmethod");
+        assert!(!bmeth.contains("PatchPoint NoEPEscape(ny_make_bm)"), "{bmeth}");
+
+        let proc_hir = hir_string_with_inlining("ny_pass_proc");
+        assert!(proc_hir.contains("= InvokeBlock "), "{proc_hir}");
+    }
+
+    #[test]
     fn test_inline_object_new_no_escape() {
         // Mirrors the object-new-no-escape benchmark from ruby-bench.
         eval("

@@ -1032,7 +1032,7 @@ enum InlineCall {
 }
 
 /// Operands of an [`Insn::PopInlineFrame`]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct InlineFramePop {
     /// ISEQ of the frame to pop
     iseq: IseqPtr,
@@ -1047,6 +1047,15 @@ impl InlineFramePop {
     fn insn(self) -> Insn {
         Insn::PopInlineFrame { iseq: self.iseq, argc: self.argc, state: self.state }
     }
+}
+
+/// An inlined method or block frame; stores no BlockId so it stays valid across passes.
+#[derive(Clone, Copy, Debug)]
+struct InlinedFrame {
+    /// The literal block passed to the method, if any
+    blockiseq: Option<IseqPtr>,
+    /// Operands for a PopInlineFrame that pops the frame
+    pop: InlineFramePop,
 }
 
 /// A method frame inlined with a literal block that may throw. If the block is inlined in the
@@ -3174,6 +3183,8 @@ pub struct Function {
     /// not count Snapshot, PatchPoint, etc.
     /// Currently updated by `infer_types` as a heuristic but that is not a guarantee.
     num_instructions: usize,
+    /// Inlined frames keyed by their caller Snapshot for nested `yield` resolution.
+    inlined_frames: HashMap<InsnId, InlinedFrame>,
 }
 
 /// The kind of a value an ISEQ returns
@@ -3461,6 +3472,7 @@ impl Function {
             param_types: vec![],
             profiles: ProfileOracle::new(),
             num_instructions: 0,
+            inlined_frames: HashMap::new(),
         }
     }
 
@@ -6960,12 +6972,14 @@ impl Function {
                     InlineCall::InvokeBlock { .. } => incr_counter!(inline_block_count),
                 }
                 did_inline = true;
-                let throwing_blockiseq = match call_block {
-                    Some(BlockHandler::BlockIseq(blockiseq)) if crate::codegen::block_iseq_may_throw(blockiseq) => Some(blockiseq),
+                let blockiseq = match call_block {
+                    Some(BlockHandler::BlockIseq(blockiseq)) => Some(blockiseq),
                     _ => None,
                 };
+                let pop = InlineFramePop { iseq, argc: args_len, state };
+                self.inlined_frames.insert(post_send_caller, InlinedFrame { blockiseq, pop });
+                let throwing_blockiseq = blockiseq.filter(|&blockiseq| crate::codegen::block_iseq_may_throw(blockiseq));
                 if let Some(blockiseq) = throwing_blockiseq {
-                    let pop = InlineFramePop { iseq, argc: args_len, state };
                     yielders.insert(post_send_caller, InlinedYielder { blockiseq, return_block: continuation, pop });
                 }
                 if has_returning_block {
@@ -7146,6 +7160,31 @@ impl Function {
         }
 
         did_inline
+    }
+
+    /// Find the inlined method frame that a `yield` in `state`'s frame resolves to.
+    fn inlined_local_frame(&self, state: &FrameState) -> Option<InlinedFrame> {
+        let frame = *self.inlined_frames.get(&state.caller()?)?;
+        if frame.pop.iseq != state.iseq {
+            return None;
+        }
+        match unsafe { rb_get_iseq_body_type(state.iseq) } {
+            ISEQ_TYPE_METHOD => Some(frame),
+            ISEQ_TYPE_BLOCK => self.yielded_block_local_frame(state.iseq, self.frame_state_ref(frame.pop.state)),
+            _ => None,
+        }
+    }
+
+    /// Find the inlined method frame that a `yield` in `block_iseq` resolves to from `yield_state`.
+    fn yielded_block_local_frame(&self, block_iseq: IseqPtr, yield_state: &FrameState) -> Option<InlinedFrame> {
+        if u32::try_from(unsafe { rb_zjit_insn_to_bare_insn(yield_state.get_opcode()) }) != Ok(YARVINSN_invokeblock) {
+            return None;
+        }
+        let yielder = self.inlined_local_frame(yield_state)?;
+        if yielder.blockiseq != Some(block_iseq) {
+            return None;
+        }
+        self.inlined_local_frame(self.frame_state_ref(yielder.pop.state))
     }
 
     /// Find where a `break` or non-local `return` from an inlined block can go without a `throw`.
@@ -11772,17 +11811,9 @@ fn add_iseq_to_hir(
                         }
                     }
 
+                    let level = get_lvar_level(exit_state.iseq);
                     let inlined_known_block = if let AddIseqMode::Inlined { block: Some(BlockHandler::BlockIseq(bi)), .. } = mode {
-                        if can_direct_invoke_block(flags)
-                            // `blockiseq` is only set for inlined methods, so exit_state.iseq is a method iseq and this is
-                            // always 0. That matters because the emit below is guard-free and bakes in both level 0
-                            // and *this* frame's block (bi) — sound only when the yield resolves to this exact frame.
-                            // Inlined blocks don't set `blockiseq` since their yield resolves to an ancestor frame (level > 0).
-                            // TODO: To stay guard-free there, we'd bake in get_lvar_level(...) as the level and fetch
-                            // that ancestor's blockiseq from the inline caller chain instead of bi.
-                            && get_lvar_level(exit_state.iseq) == 0 {
-                            // Allow a literal block that may `throw`. Its `break` and non-local `return` unwind the
-                            // frames like the interpreter, and the iterations that don't throw skip the generic dispatch.
+                        if can_direct_invoke_block(flags) && level == 0 {
                             match can_direct_invoke_block_iseq(bi, args.len(), true) {
                                 Ok(()) => Some(bi),
                                 Err(reason) => {
@@ -11791,23 +11822,35 @@ fn add_iseq_to_hir(
                                 }
                             }
                         } else { None }
+                    } else if let AddIseqMode::Inlined { block: None, caller, .. } = mode {
+                        let local_iseq = unsafe { rb_get_iseq_body_local_iseq(iseq) };
+                        if level > 0 && can_direct_invoke_block(flags) && !iseq_ep_escaped(local_iseq) {
+                            fun.yielded_block_local_frame(iseq, fun.frame_state_ref(caller))
+                                .filter(|local_frame| local_frame.pop.iseq == local_iseq)
+                                .and_then(|local_frame| local_frame.blockiseq)
+                                .and_then(|bi| match can_direct_invoke_block_iseq(bi, args.len(), true) {
+                                    Ok(()) => Some(bi),
+                                    Err(reason) => {
+                                        fallback_reason = reason;
+                                        None
+                                    }
+                                })
+                        } else { None }
                     } else { None };
 
                     let result = if let Some(block_iseq) = inlined_known_block {
-                        // A call before this `yield` may have escaped the EP and replaced the block handler
-                        // with a Proc. A frame with locals has this patch point after every such call already.
                         let ep_may_escape = has_backward_branch
                             || first_ep_escape_idx.is_some_and(|idx| idx.to_usize() < exit_state.insn_idx);
-                        if state.locals.is_empty() && ep_may_escape {
-                            fun.push_insn(block, Insn::PatchPoint { invariant: Invariant::NoEPEscape(iseq), state: exit_id });
+                        if level > 0 || (state.locals.is_empty() && ep_may_escape) {
+                            let local_iseq = unsafe { rb_get_iseq_body_local_iseq(iseq) };
+                            fun.push_insn(block, Insn::PatchPoint { invariant: Invariant::NoEPEscape(local_iseq), state: exit_id });
                         }
-                        fun.push_invoke_block_iseq_direct(block, block_iseq, 0, args, exit_id)
+                        fun.push_invoke_block_iseq_direct(block, block_iseq, level, args, exit_id)
                     } else if inlined_blockarg_proc {
                         // TODO: Specialize a known BlockArgProc. InvokeBlockIseqDirect assumes a non-lambda
                         // ISEQ block, so it needs guards on what the Proc wraps.
                         fun.push_insn(block, Insn::InvokeBlock { cd, args, state: exit_id, reason: fallback_reason })
                     } else {
-                        let level = get_lvar_level(exit_state.iseq);
                         let (continue_block, result) = if !direct_iseqs.is_empty() {
                             let monomorphic_iseq = block_handler_summary.as_ref().is_some_and(|summary| summary.is_monomorphic());
                             fun.dispatch_invoke_block_iseqs(&direct_iseqs, monomorphic_iseq, block, insn_idx, level, cd, flags, args, exit_id)
