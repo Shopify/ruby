@@ -30,6 +30,7 @@
 #include "shape.h"
 #include "eval_intern.h"
 #include "internal/object.h"
+#include "id_table.h"
 
 #ifndef _WIN32
 #include <sys/mman.h>
@@ -307,6 +308,27 @@ bool
 rb_zjit_iclass_for_refinement_p(VALUE iclass)
 {
     return RICLASS_FOR_REFINEMENT_P(iclass);
+}
+
+// Return the cached method entry for `mid_sym` on the class of `recv`, or NULL if absent.
+// Never fills the cache, so it never allocates or takes the VM lock.
+const rb_callable_method_entry_t *
+rb_zjit_cached_cme(VALUE recv, VALUE mid_sym)
+{
+    VALUE klass = CLASS_OF(recv);
+    if (rb_multi_ractor_p() || !RCLASS_PRIME_CLASSEXT_WRITABLE_P(klass)) {
+        return NULL;
+    }
+    ID mid = rb_sym2id(mid_sym);
+    VALUE cc_tbl = RUBY_ATOMIC_VALUE_LOAD(RCLASS_PRIME_CC_TBL(klass));
+    VALUE ccs_data;
+    if (cc_tbl && rb_managed_id_table_lookup(cc_tbl, mid, &ccs_data)) {
+        const struct rb_class_cc_entries *ccs = (const struct rb_class_cc_entries *)ccs_data;
+        if (LIKELY(!METHOD_ENTRY_INVALIDATED(ccs->cme))) {
+            return ccs->cme;
+        }
+    }
+    return NULL;
 }
 
 /* Sets all of the required shape flags for the object including the layout type,

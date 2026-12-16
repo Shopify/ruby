@@ -377,6 +377,7 @@ fn main() {
         .allowlist_function("rb_zjit_sym_start_with")
         .allowlist_function("rb_zjit_sym_end_with")
         .allowlist_function("rb_zjit_str_include")
+        .allowlist_function("rb_zjit_cached_cme")
         .allowlist_function("rb_zjit_defined_ivar")
         .allowlist_function("rb_zjit_insn_leaf")
         .allowlist_type("jit_bindgen_constants")
