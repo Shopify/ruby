@@ -13566,3 +13566,126 @@ fn test_send_cfunc_polymorphic_method_entry_check() {
         [run(subs[0].new), run(subs[0].new.freeze), run(Class.new.new.freeze), run(override.new)]
     "#), @"[false, true, true, :custom]");
 }
+
+#[test]
+fn test_cd_cc_empty_megamorphic_mixed_receivers_and_attr_reader() {
+    with_inlining(|| {
+        crate::options::enable_zjit_stats();
+        eval("
+            module TagM; end
+            class BaseL
+              attr_reader :lvl
+              def initialize(l) = (@lvl = l)
+              def calc(x) = yield(x + @lvl)
+              def self_chain(x) = calc(x) { |v| v * 2 }
+            end
+            class SubL < BaseL; end
+            class OtherL; def lvl = :other_lvl; def calc(x) = yield(x + 100); end
+            def call_calc(o, x) = o.calc(x) { |v| v + 1 }
+            def call_lvl(o) = o.lvl
+            $l1 = BaseL.new(2).extend(TagM)
+            $l2 = SubL.new(5).extend(TagM)
+            $l3 = BaseL.new(1)
+            3.times { call_calc($l1, 3); call_lvl($l1); $l1.self_chain(1) }
+        ");
+        let counters = crate::state::ZJITState::get_counters();
+        let mega_before = counters.send_fallback_send_megamorphic;
+        let opt_before = counters.inline_iseq_optimized_send_count + counters.iseq_optimized_send_count;
+        assert_snapshot!(assert_compiles("[call_calc($l1, 3), call_lvl($l1), $l1.self_chain(4)]"), @"[6, 2, 12]");
+        assert_eq!(counters.send_fallback_send_megamorphic, mega_before);
+        assert!(counters.inline_iseq_optimized_send_count + counters.iseq_optimized_send_count > opt_before);
+        let miss_mid = counters.send_fallback_send_method_entry_miss;
+        assert_snapshot!(
+            assert_compiles_allowing_exits("
+                oth = OtherL.new
+                imms = [1, nil, false].map { |v| begin; call_lvl(v); rescue NoMethodError; :imm_err; end }
+                [call_calc($l2, 3), call_calc($l3, 3), call_lvl($l2), call_lvl($l3), call_calc(oth, 3), call_lvl(oth), imms]
+            "),
+            @"[9, 5, 5, 1, 104, :other_lvl, [:imm_err, :imm_err, :imm_err]]"
+        );
+        assert!(counters.send_fallback_send_method_entry_miss > miss_mid);
+    });
+}
+
+#[test]
+fn test_cd_cc_empty_megamorphic_invalidation_and_visibility() {
+    with_inlining(|| {
+        eval("
+            module TagV; end
+            module ExtOv; def val = :ext; end
+            module PrepM; def val = :prep; end
+            class VisBase
+              def val = :base
+              def call_priv = secret
+              def call_prot = prot_m
+              alias aliased_val val
+              private def secret = :priv
+              protected def prot_m = :prot
+            end
+            def get_val(o) = o.val
+            def get_alias(o) = o.aliased_val
+            def get_priv_ext(o) = (o.secret rescue :denied)
+            o = VisBase.new.extend(TagV)
+            3.times { get_val(o); get_alias(o); o.call_priv; o.call_prot; get_priv_ext(o) }
+        ");
+        assert_snapshot!(
+            assert_compiles_allowing_exits("
+                o1 = VisBase.new.extend(TagV); o2 = VisBase.new.extend(TagV)
+                res = [get_val(o1), get_alias(o1), o1.call_priv, o1.call_prot, get_priv_ext(o1)]
+                def o1.val = :singleton; res << get_val(o1)
+                o2.extend(ExtOv); res << get_val(o2)
+                o3 = VisBase.new.extend(TagV)
+                class VisBase; def val = :redef; end
+                res << get_val(o3) << get_alias(o3)
+                VisBase.prepend(PrepM); res << get_val(o3)
+                class VisBase; remove_method :aliased_val; end
+                res << (get_alias(o3) rescue :removed)
+            "),
+            @"[:base, :base, :priv, :prot, :denied, :singleton, :ext, :redef, :base, :prep, :removed]"
+        );
+    });
+}
+
+#[test]
+fn test_cd_cc_empty_megamorphic_refinement_gc_and_ractor() {
+    with_inlining(|| {
+        assert_snapshot!(inspect(r#"
+            module TagG; end
+            class RefBase; def m = :base; end
+            module RefMod; refine RefBase do; def m = :refined; end; end
+            def call_plain(o) = o.m
+            class RefCaller; using RefMod; def call_ref(o) = o.m; end
+            o = RefBase.new.extend(TagG); rc = RefCaller.new
+            3.times { call_plain(o); rc.call_ref(o) }
+            wm = ObjectSpace::WeakMap.new
+            20.times { |i| t = RefBase.new.extend(TagG); wm[t] = i; call_plain(t) }
+            4.times { GC.start(full_mark: true, immediate_sweep: true) }
+            GC.compact
+            r_val = Ractor.new { RefBase.new.m }.value
+            [call_plain(o), rc.call_ref(o), wm.size < 20, r_val, call_plain(o)]
+        "#), @"[:base, :refined, true, :base, :base]");
+    });
+}
+
+#[test]
+fn test_cd_cc_empty_megamorphic_ruby_box() {
+    unsafe { std::env::set_var("RUBY_BOX", "1") };
+    with_inlining(|| {
+        crate::options::enable_zjit_stats();
+        let counters = crate::state::ZJITState::get_counters();
+        let miss_before = counters.send_fallback_send_method_entry_miss;
+        let mega_before = counters.send_fallback_send_megamorphic;
+        assert_snapshot!(inspect(r#"
+            b1 = Ruby::Box.new; b2 = Ruby::Box.new
+            b1.eval("module T; end; class StandardError; def box_m = :b1; end; class R; def run(o) = o.box_m; end")
+            b2.eval("module T; end; class StandardError; def box_m = :b2; end; class R; def run(o) = o.box_m; end")
+            r1, o1 = b1.eval("[R.new, ArgumentError.allocate.extend(T)]")
+            r2, o2 = b2.eval("[R.new, ArgumentError.allocate.extend(T)]")
+            3.times { r1.run(o1); r2.run(o2) }
+            [r1.run(o1), r2.run(o2)]
+        "#), @"[:b1, :b2]");
+        assert_eq!(counters.send_fallback_send_method_entry_miss, miss_before);
+        assert!(counters.send_fallback_send_megamorphic > mega_before);
+    });
+}
+

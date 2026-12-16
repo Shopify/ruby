@@ -30108,6 +30108,42 @@ mod hir_opt_tests {
     }
 
     #[test]
+    fn test_empty_megamorphic_send_uses_cd_cc_guard() {
+        eval("
+            module ExtTag; def from_ext = 9; end
+            class LogBase
+              attr_reader :lvl
+              def initialize(l) = (@lvl = l)
+              def inc(x) = x + 1
+            end
+            def call_iseq(o, x) = o.inc(x)
+            def call_ivar(o) = o.lvl
+            def call_singleton_def(o) = o.only_s
+            def call_ext_mod(o) = o.from_ext
+            o = LogBase.new(3).extend(ExtTag)
+            def o.only_s = 7
+            2.times { call_iseq(o, 1); call_ivar(o); call_singleton_def(o); call_ext_mod(o) }
+        ");
+        let iseq_hir = hir_string_with_inlining("call_iseq");
+        assert!(iseq_hir.contains("PatchPoint RootBoxOnly"), "{iseq_hir}");
+        assert!(iseq_hir.contains("PatchPoint SingleRactorMode"), "{iseq_hir}");
+        assert!(iseq_hir.contains("PatchPoint MethodRedefined"), "{iseq_hir}");
+        assert!(iseq_hir.contains("CondBranchHasType") && iseq_hir.contains("HeapBasicObject"), "{iseq_hir}");
+        assert!(iseq_hir.contains(":cd_cc@") && iseq_hir.contains(":cc_klass@") && iseq_hir.contains(":cc_cme@"), "{iseq_hir}");
+        assert!(iseq_hir.contains("PushInlineFrame :inc,"), "{iseq_hir}");
+        assert!(iseq_hir.contains("Send: receiver class doesn't call the profiled method"), "{iseq_hir}");
+
+        let ivar_hir = hir_string_with_inlining("call_ivar");
+        assert!(ivar_hir.contains(":cc_cme@") && ivar_hir.contains("GetIvar") && ivar_hir.contains("Send: receiver class doesn't call the profiled method"), "{ivar_hir}");
+
+        let s_hir = hir_string_with_inlining("call_singleton_def");
+        assert!(!s_hir.contains(":cc_cme@") && s_hir.contains("Send: megamorphic call site"), "{s_hir}");
+
+        let e_hir = hir_string_with_inlining("call_ext_mod");
+        assert!(!e_hir.contains(":cc_cme@") && e_hir.contains("Send: megamorphic call site"), "{e_hir}");
+    }
+
+    #[test]
     fn test_inline_object_new_no_escape() {
         // Mirrors the object-new-no-escape benchmark from ruby-bench.
         eval("

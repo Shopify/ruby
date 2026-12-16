@@ -3564,6 +3564,16 @@ fn gen_cond_branch_has_type(jit: &mut JITState, asm: &mut Assembler, val: lir::O
     } else if ty.is_immediate() {
         // All immediate types' guard should have been handled above
         panic!("unexpected immediate guard type: {ty}");
+    } else if ty.bit_equal(types::HeapBasicObject) {
+        if val_type.is_subtype(types::HeapBasicObject) {
+            asm.jmp(true_target);
+            return;
+        }
+        let val = asm.load_mem(val);
+        asm.test(val, Opnd::UImm(u64::from(RUBY_IMMEDIATE_MASK)));
+        asm.jnz(jit, false_target.clone());
+        asm.cmp(val, Qfalse.into());
+        lir::Insn::Jne
     } else if let Some(expected_class) = ty.runtime_exact_ruby_class() {
         // If val isn't in a register, load it to use it as the base of Opnd::mem later.
         // TODO: Max thinks codegen should not care about the shapes of the operands except to create them. (Shopify/ruby#685)

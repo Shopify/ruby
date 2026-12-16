@@ -957,6 +957,10 @@ pub enum FieldName {
     VM_ENV_DATA_INDEX_SPECVAL,
     VM_ENV_DATA_INDEX_FLAGS,
     RBASIC_FLAGS,
+    RBASIC_KLASS,
+    cd_cc,
+    cc_klass,
+    cc_cme,
     code_iseq,
     captured_self,
     ec_cfp,
@@ -4095,8 +4099,7 @@ impl Function {
             | InvokeSuperForward { reason, .. }
             | InvokeBlock { reason, .. }
             => {
-                // Ignore the case where the instruction is intentionally a fallback for a
-                // polymorphic send. We already know that case is a lost cause.
+                // Ignore intentional fallback sends from polymorphic or cached-CME dispatch.
                 if !matches!(*reason, SendFallbackReason::SendPolymorphicFallback | SendFallbackReason::SendMethodEntryMiss) {
                     *reason = dynamic_send_reason;
                 }
@@ -5879,6 +5882,117 @@ impl Function {
         args[caller_args.splat_arg_idx.unwrap()]
     }
 
+    /// Guard an empty-profile megamorphic send (e.g. singleton-extended receivers) against `cd->cc`.
+    fn try_specialize_empty_megamorphic_send(&mut self, mut block: BlockId, insn_id: InsnId) -> Option<BlockId> {
+        let (recv, cd, state, args, send_block, caller_splat_length) = match self.resolve(insn_id).insn(self) {
+            &Insn::Send { recv, cd, state, ref args, block, caller_splat_length, .. } =>
+                (recv, cd, state, args.clone(), block, caller_splat_length),
+            _ => return None,
+        };
+        if caller_splat_length.is_some() || !matches!(send_block, None | Some(BlockHandler::BlockIseq(_))) {
+            return None;
+        }
+        let ci = unsafe { (*cd).ci };
+        let flags = unsafe { rb_vm_ci_flag(ci) };
+        if unspecializable_call_type(flags) {
+            return None;
+        }
+        let lookup_cme = unsafe { rb_zjit_call_data_cme(cd) };
+        if lookup_cme.is_null() {
+            return None;
+        }
+        let visibility = unsafe { METHOD_ENTRY_VISI(lookup_cme) };
+        match (visibility, flags & VM_CALL_FCALL != 0) {
+            (METHOD_VISI_PUBLIC, _) | (METHOD_VISI_PRIVATE | METHOD_VISI_PROTECTED, true) => {}
+            _ => return None,
+        }
+
+        let mut cme = lookup_cme;
+        let mut def_type = unsafe { get_cme_def_type(cme) };
+        while def_type == VM_METHOD_TYPE_ALIAS {
+            cme = unsafe { rb_aliased_callable_method_entry(cme) };
+            def_type = unsafe { get_cme_def_type(cme) };
+        }
+        let iseq_call = match def_type {
+            VM_METHOD_TYPE_ISEQ => {
+                let iseq = unsafe { get_def_iseq_ptr((*cme).def) };
+                let caller_args = CallerArguments::new(&args, ci);
+                let call = self.build_send_direct_args(&caller_args, None, iseq, send_block.is_some()).ok()?;
+                Some((iseq, call))
+            }
+            VM_METHOD_TYPE_IVAR if send_block.is_none() && args.is_empty() => None,
+            _ => return None,
+        };
+        if unsafe { rb_jit_multi_ractor_p() } || invariants::non_root_box_created() {
+            return None;
+        }
+
+        let mid = unsafe { vm_ci_mid(ci) };
+        let owner = unsafe { (*lookup_cme).owner };
+        assert!(self.assume_root_box(block, state));
+        assert!(self.assume_single_ractor_mode(block, state));
+        self.push_insn(block, Insn::PatchPoint {
+            invariant: Invariant::MethodRedefined { klass: owner, method: mid, cme: lookup_cme },
+            state,
+        });
+
+        let insn_idx = u32::try_from(self.frame_state_insn_idx(state)).unwrap();
+        let cme_block = self.new_block(insn_idx);
+        let hit_block = self.new_block(insn_idx);
+        let miss_block = self.new_block(insn_idx);
+        let join_block = self.new_block(insn_idx);
+        let join_param = self.push_insn(join_block, Insn::Param);
+        self.insn_types[join_param] = types::BasicObject;
+
+        let edge = |target| BranchEdge { target, args: vec![] };
+        let heap_recv = if self.is_a(recv, types::HeapBasicObject) {
+            recv
+        } else {
+            let heap_block = self.new_block(insn_idx);
+            self.push_insn(block, Insn::CondBranchHasType(Box::new(CondBranchHasTypeData {
+                val: recv, expected: types::HeapBasicObject, if_true: edge(heap_block), if_false: edge(miss_block),
+            })));
+            block = heap_block;
+            self.push_insn_typed(block, Insn::RefineType { val: recv, new_type: types::HeapBasicObject })
+        };
+
+        let load_typed = |fun: &mut Self, b: BlockId, r: InsnId, id: FieldName, offset: i32, ty: Type| {
+            fun.push_insn_typed(b, Insn::LoadField { recv: r, id, offset, return_type: ty, num_bits: ty.num_bits() })
+        };
+        let recv_klass = load_typed(self, block, heap_recv, FieldName::RBASIC_KLASS, RUBY_OFFSET_RBASIC_KLASS, types::CUInt64);
+        let cd_ptr = self.push_insn_typed(block, Insn::Const { val: Const::CPtr(cd.cast()) });
+        let cc = load_typed(self, block, cd_ptr, FieldName::cd_cc, i32::try_from(RUBY_OFFSET_CD_CC).unwrap(), types::CPtr);
+        let cc_klass = load_typed(self, block, cc, FieldName::cc_klass, i32::try_from(RUBY_OFFSET_CC_KLASS).unwrap(), types::CUInt64);
+        let klass_ok = self.push_insn_typed(block, Insn::IsBitEqual { left: recv_klass, right: cc_klass });
+        self.push_insn(block, Insn::CondBranch { val: klass_ok, if_true: edge(cme_block), if_false: edge(miss_block) });
+
+        let cc_cme = load_typed(self, cme_block, cc, FieldName::cc_cme, i32::try_from(RUBY_OFFSET_CC_CME).unwrap(), types::RubyValue);
+        let expected_cme = self.push_insn_typed(cme_block, Insn::Const { val: Const::Value(VALUE::from(lookup_cme)) });
+        let cme_ok = self.push_insn_typed(cme_block, Insn::IsBitEqual { left: cc_cme, right: expected_cme });
+        self.push_insn(cme_block, Insn::CondBranch { val: cme_ok, if_true: edge(hit_block), if_false: edge(miss_block) });
+
+        let hit_result = if let Some((iseq, call)) = iseq_call {
+            let SendDirectArgs { state: send_state, args: send_args, jit_entry_idx } =
+                self.emit_send_direct_args(hit_block, call, &args, state, state);
+            self.try_inline_send_direct(hit_block, Insn::SendDirect(Box::new(SendDirectData {
+                recv: heap_recv, cd, cme, iseq, args: send_args, jit_entry_idx,
+                state: send_state, exit_state: state, block: send_block,
+            })))
+        } else {
+            let attr_id = unsafe { get_cme_def_body_attr_id(cme) };
+            self.push_insn_typed(hit_block, Insn::GetIvar { self_val: heap_recv, id: attr_id, ic: ptr::null(), state })
+        };
+        self.push_insn(hit_block, Insn::Jump(BranchEdge { target: join_block, args: vec![hit_result] }));
+
+        let miss_send = self.push_insn_typed(miss_block, Insn::Send {
+            recv, cd, block: send_block, args, caller_splat_length: None, state, reason: SendMethodEntryMiss,
+        });
+        self.push_insn(miss_block, Insn::Jump(BranchEdge { target: join_block, args: vec![miss_send] }));
+
+        self.make_equal_to(insn_id, join_param);
+        Some(join_block)
+    }
+
     /// Specialize `send` into `arm_block`, then jump to `join_block` with the result.
     fn specialize_send_arm(&mut self, mut arm_block: BlockId, send: Insn, recv_spec: SpecializedReceiver, method: Result<ResolvedMethod, SendFallbackReason>, join_block: BlockId) {
         let arm_send = self.new_insn(send);
@@ -6567,6 +6681,10 @@ impl Function {
                 }
                 match resolved.insn(self) {
                     &Insn::Send { recv, cd, state, reason, .. } => {
+                        if reason == SendMethodEntryMiss {
+                            self.push_insn_id(block, insn_id);
+                            continue;
+                        }
                         let can_dispatch = matches!(reason, Uncategorized(_));
                         let class_statically_known = self.type_of(recv).runtime_exact_ruby_class().is_some();
                         // Don't do polymorphic dispatch if we already know the class statically; fall through.
@@ -6602,6 +6720,15 @@ impl Function {
                             | ReceiverTypeResolution::Megamorphic
                             | ReceiverTypeResolution::Polymorphic) => {
                                 let summary = self.profile_summary(&self.profiles, recv, state);
+                                if matches!(resolution, ReceiverTypeResolution::Megamorphic)
+                                    && can_dispatch
+                                    && !class_statically_known
+                                    && summary.buckets().iter().all(|b| b.is_empty()) {
+                                    if let Some(join_block) = self.try_specialize_empty_megamorphic_send(block, insn_id) {
+                                        block = join_block;
+                                        continue;
+                                    }
+                                }
                                 if let Some((next_block, _)) = self.try_send_direct_on_method_entry(block, insn_id, &summary, state) {
                                     block = next_block;
                                     continue;

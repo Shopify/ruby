@@ -55,6 +55,9 @@ enum zjit_struct_offsets {
     RUBY_RARRAY_SHARED_ROOT_FLAG = RARRAY_SHARED_ROOT_FLAG,
     RUBY_RARRAY_EMBED_CAPA_SHIFT = SHAPE_FLAG_SHIFT + SHAPE_ID_CAPACITY_OFFSET,
     RUBY_RARRAY_EMBED_CAPA_MASK = SHAPE_ID_CAPACITY_MAX,
+    RUBY_OFFSET_CD_CC = offsetof(struct rb_call_data, cc),
+    RUBY_OFFSET_CC_KLASS = offsetof(struct rb_callcache, klass),
+    RUBY_OFFSET_CC_CME = offsetof(struct rb_callcache, cme_),
 };
 
 // Struct offsets that cannot be constants in the checked-in bindgen output
@@ -329,6 +332,45 @@ rb_zjit_cached_cme(VALUE recv, VALUE mid_sym)
         }
     }
     return NULL;
+}
+
+static bool
+object_singleton_class_p(VALUE klass)
+{
+    if (!klass || UNDEF_P(klass) || !RB_TYPE_P(klass, T_CLASS) || !RCLASS_SINGLETON_P(klass)) return false;
+    VALUE attached = RCLASS_ATTACHED_OBJECT(klass);
+    while (RB_TYPE_P(attached, T_CLASS) && RCLASS_SINGLETON_P(attached)) {
+        attached = RCLASS_ATTACHED_OBJECT(attached);
+    }
+    return !RB_TYPE_P(attached, T_MODULE) && !RB_TYPE_P(attached, T_CLASS);
+}
+
+static bool
+cme_retains_object_singleton_p(const rb_callable_method_entry_t *cme)
+{
+    return object_singleton_class_p(cme->owner) || object_singleton_class_p(cme->defined_class)
+        || (RB_TYPE_P(cme->defined_class, T_ICLASS) && object_singleton_class_p(RCLASS_INCLUDER(cme->defined_class)));
+}
+
+extern const rb_callable_method_entry_t *rb_aliased_callable_method_entry(const rb_callable_method_entry_t *me);
+
+// Return the cached CME for an empty-profile send if it is safe to guard at run time.
+const rb_callable_method_entry_t *
+rb_zjit_call_data_cme(const struct rb_call_data *cd)
+{
+    if (rb_box_available()) return NULL;
+    const struct rb_callcache *cc = cd->cc;
+    if (!cc || !vm_cc_markable(cc) || vm_cc_refinement_p(cc) || vm_cc_super_p(cc) || vm_cc_invalidated_p(cc)) return NULL;
+    const rb_callable_method_entry_t *lookup_cme = vm_cc_cme(cc);
+    if (!lookup_cme || lookup_cme->called_id != vm_ci_mid(cd->ci)) return NULL;
+    const rb_callable_method_entry_t *cme = lookup_cme;
+    for (;;) {
+        if (!cme || UNDEFINED_METHOD_ENTRY_P(cme) || METHOD_ENTRY_INVALIDATED(cme)) return NULL;
+        if (cme_retains_object_singleton_p(cme) || RICLASS_FOR_REFINEMENT_P(cme->defined_class)) return NULL;
+        if (cme->def->type != VM_METHOD_TYPE_ALIAS) break;
+        cme = rb_aliased_callable_method_entry(cme);
+    }
+    return lookup_cme;
 }
 
 /* Sets all of the required shape flags for the object including the layout type,

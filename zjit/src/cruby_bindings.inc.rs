@@ -2105,6 +2105,9 @@ pub const RUBY_OFFSET_RARRAY_AS_HEAP_AUX_CAPA: zjit_struct_offsets = 24;
 pub const RUBY_RARRAY_SHARED_ROOT_FLAG: zjit_struct_offsets = 16777216;
 pub const RUBY_RARRAY_EMBED_CAPA_SHIFT: zjit_struct_offsets = 51;
 pub const RUBY_RARRAY_EMBED_CAPA_MASK: zjit_struct_offsets = 127;
+pub const RUBY_OFFSET_CD_CC: zjit_struct_offsets = 8;
+pub const RUBY_OFFSET_CC_KLASS: zjit_struct_offsets = 8;
+pub const RUBY_OFFSET_CC_CME: zjit_struct_offsets = 16;
 pub type zjit_struct_offsets = u32;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -2472,6 +2475,7 @@ unsafe extern "C" {
     pub fn rb_zjit_singleton_class_p(klass: VALUE) -> bool;
     pub fn rb_zjit_iclass_for_refinement_p(iclass: VALUE) -> bool;
     pub fn rb_zjit_cached_cme(recv: VALUE, mid_sym: VALUE) -> *const rb_callable_method_entry_t;
+    pub fn rb_zjit_call_data_cme(cd: *const rb_call_data) -> *const rb_callable_method_entry_t;
     pub fn rb_zjit_defined_ivar(obj: VALUE, id: ID, pushval: VALUE) -> VALUE;
     pub fn rb_zjit_method_tracing_currently_enabled() -> bool;
     pub fn rb_zjit_iseq_tracing_currently_enabled() -> bool;
