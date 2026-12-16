@@ -31982,4 +31982,16 @@ mod hir_opt_tests {
         assert!(hir.contains("Const Value(false)"), "expected nil match? folded to false in HIR:\n{hir}");
     }
 
+
+    #[test]
+    fn test_send_kw_splat_to_kwrest_inlines_hash_copy() {
+        eval(r"
+            def callee(a, **kw) = kw
+            def test(h) = callee(1, **h)
+            test({x: 1})
+        ");
+        let hir = hir_string("test");
+        assert!(hir.contains("HashCopy "), "expected HashCopy in HIR:\n{hir}");
+        assert!(!hir.contains("Send "), "expected direct send/inline in HIR:\n{hir}");
+    }
 }

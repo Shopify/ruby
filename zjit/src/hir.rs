@@ -1196,6 +1196,7 @@ pub enum Insn {
     HashAref { hash: InsnId, key: InsnId, state: InsnId },
     HashAset { hash: InsnId, key: InsnId, val: InsnId, state: InsnId },
     HashDup { val: InsnId, state: InsnId },
+    HashCopy { val: InsnId, state: InsnId },
 
     /// Allocate an instance of the `val` object without calling `#initialize` on it.
     /// This can:
@@ -1730,7 +1731,8 @@ macro_rules! for_each_operand_impl {
             }
             Insn::ArrayDup { val, state }
             | Insn::Throw { val, state, .. }
-            | Insn::HashDup { val, state } => {
+            | Insn::HashDup { val, state }
+            | Insn::HashCopy { val, state } => {
                 $visit_one!(*val);
                 $visit_one!(*state);
             }
@@ -2018,7 +2020,7 @@ impl Insn {
             Insn::AdjustBounds { .. } => effects::Empty,
             Insn::HashAref { .. } => effects::Any,
             Insn::HashAset { .. } => effects::Any,
-            Insn::HashDup { .. } => allocates,
+            Insn::HashDup { .. } | Insn::HashCopy { .. } => allocates,
             Insn::ObjectAlloc { .. } => effects::Any,
             Insn::ObjectAllocClass { .. } => allocates,
             Insn::Test { .. } => effects::Empty,
@@ -2385,6 +2387,7 @@ impl<'a> std::fmt::Display for InsnPrinter<'a> {
             }
             Insn::ArrayDup { val, .. } => { write!(f, "ArrayDup {val}") }
             Insn::HashDup { val, .. } => { write!(f, "HashDup {val}") }
+            Insn::HashCopy { val, .. } => { write!(f, "HashCopy {val}") }
             Insn::HashAref { hash, key, .. } => { write!(f, "HashAref {hash}, {key}")}
             Insn::HashAset { hash, key, val, .. } => { write!(f, "HashAset {hash}, {key}, {val}")}
             Insn::ObjectAlloc { val, .. } => { write!(f, "ObjectAlloc {val}") }
@@ -3201,6 +3204,14 @@ struct CallerArguments<'a> {
     kwarg_count: usize,
     /// Index of the caller splat array, when VM_CALL_ARGS_SPLAT is set.
     splat_arg_idx: Option<usize>,
+    /// A caller `**hash`, removed from `original`, passed to a `**kwrest`-only callee.
+    kwrest_hash: Option<KwrestHash>,
+}
+
+#[derive(Clone, Copy)]
+struct KwrestHash {
+    hash: InsnId,
+    dup: bool,
 }
 
 impl<'a> CallerArguments<'a> {
@@ -3221,7 +3232,7 @@ impl<'a> CallerArguments<'a> {
             None
         };
 
-        Self { original, flags, kwarg, kwarg_count, splat_arg_idx }
+        Self { original, flags, kwarg, kwarg_count, splat_arg_idx, kwrest_hash: None }
     }
 }
 
@@ -3253,6 +3264,8 @@ enum SendDirectArg {
     KeywordHash(Vec<SendDirectArg>),
     /// Values to materialize as the Array passed to a callee rest parameter.
     RestArray(Vec<SendDirectArg>),
+    /// A Hash to copy with rb_hash_dup() on the selected path.
+    HashCopy(InsnId),
 }
 
 /// Side-effect-free SendDirect argument setup before HIR emission.
@@ -4066,7 +4079,7 @@ impl Function {
             Insn::AdjustBounds { .. } => types::CInt64,
             Insn::HashAref { .. } => types::BasicObject,
             Insn::NewHash { .. } => types::HashExact,
-            Insn::HashDup { .. } => types::HashExact,
+            Insn::HashDup { .. } | Insn::HashCopy { .. } => types::HashExact,
             Insn::NewRange { .. } => types::RangeExact,
             Insn::NewRangeFixnum { .. } => types::RangeExact,
             Insn::ObjectAlloc { .. } => types::HeapBasicObject,
@@ -4574,6 +4587,9 @@ impl Function {
                     .collect();
                 self.push_insn(block, Insn::NewArray { elements, state })
             }
+            SendDirectArg::HashCopy(hash) => {
+                self.push_insn(block, Insn::HashCopy { val: hash, state })
+            }
         }
     }
 
@@ -4872,7 +4888,11 @@ impl Function {
                 }
             }
             let params = unsafe { iseq.params() };
-            if elements.is_empty() && params.flags.anon_kwrest() && !params.flags.has_kw() {
+            if let Some(KwrestHash { hash, dup }) = caller_args.kwrest_hash {
+                // Copy caller `**hash` unless VM_CALL_KW_SPLAT_MUT or anonymous `**` without keywords.
+                assert!(elements.is_empty(), "the caller passes no other keywords with **hash");
+                processed_args.push(if dup { SendDirectArg::HashCopy(hash) } else { SendDirectArg::Existing(hash) });
+            } else if elements.is_empty() && params.flags.anon_kwrest() && !params.flags.has_kw() {
                 processed_args.push(SendDirectArg::Constant(Qnil));
             } else {
                 processed_args.push(SendDirectArg::KeywordHash(elements));
@@ -5623,14 +5643,47 @@ impl Function {
         // the interpreter, so it must reconstruct the stack with the block arg present.
         // Only the direct-send frame setup uses `send_frame_state`, which has the nil
         // or Proc block arg stripped from the stack.
-        let mut send_block = send_block;
         let mut send_frame_state = state;
+        let mut kwrest_hash = None;
+        let mut kwrest_guard: Option<(InsnId, Type)> = None;
+        if flags & VM_CALL_KW_SPLAT != 0
+            && flags & VM_CALL_KWARG == 0
+            && def_type == VM_METHOD_TYPE_ISEQ
+            && !unspecializable_call_type(flags & !(VM_CALL_KW_SPLAT | VM_CALL_KW_SPLAT_MUT | VM_CALL_ARGS_SPLAT | VM_CALL_ARGS_BLOCKARG)) {
+            let params = unsafe { get_def_iseq_ptr((*cme).def).params() };
+            if params.flags.has_kwrest() && !params.flags.has_kw() && !params.flags.ruby2_keywords() && !params.flags.forwardable() {
+                let trailing_block = usize::from(flags & VM_CALL_ARGS_BLOCKARG != 0);
+                if args.len() > trailing_block {
+                    let kw_splat_idx = args.len() - 1 - trailing_block;
+                    let kw_splat = args[kw_splat_idx];
+                    let kw_summary = self.profile_summary(&self.profiles, kw_splat, state);
+                    if kw_summary.is_monomorphic() && kw_summary.bucket(0).class() == unsafe { rb_cHash } {
+                        let original_argc = args.len();
+                        args.remove(kw_splat_idx);
+                        kwrest_guard = Some((kw_splat, Type::from_profiled_type(kw_summary.bucket(0))));
+                        kwrest_hash = Some(KwrestHash {
+                            hash: kw_splat,
+                            dup: flags & VM_CALL_KW_SPLAT_MUT == 0 && !params.flags.anon_kwrest(),
+                        });
+                        let new_state = self.frame_state(send_frame_state).with_replaced_args(&args, original_argc);
+                        send_frame_state = self.push_insn(block, Insn::Snapshot { state: Box::new(new_state) });
+                    }
+                }
+            }
+        }
+
+        let mut send_block = send_block;
         let mut stripped_block_arg = false;
         let mut frame_block_arg = None;
         if send_block == Some(BlockHandler::BlockArg) && def_type == VM_METHOD_TYPE_ISEQ {
+            let block_check_flags = if kwrest_hash.is_some() {
+                flags & !(VM_CALL_ARGS_BLOCKARG | VM_CALL_KW_SPLAT | VM_CALL_KW_SPLAT_MUT)
+            } else {
+                flags & !VM_CALL_ARGS_BLOCKARG
+            };
             // Reject complex argument passing before emitting any block-arg guard;
             // a guard in front of a send that stays dynamic gates nothing.
-            if unspecializable_call_type(flags & !VM_CALL_ARGS_BLOCKARG) {
+            if unspecializable_call_type(block_check_flags) {
                 self.count_complex_call_features(block, insn_id, flags, state);
                 return Err(ComplexArgPass);
             }
@@ -5666,7 +5719,7 @@ impl Function {
                     stripped_block_arg = true;
                     // Frame state for the direct send only: the block arg is removed
                     // from the stack so the callee frame is laid out correctly.
-                    let new_state = self.frame_state(state).with_replaced_args(&args, original_argc);
+                    let new_state = self.frame_state(send_frame_state).with_replaced_args(&args, original_argc);
                     send_frame_state = self.push_insn(block, Insn::Snapshot { state: Box::new(new_state) });
                 } else if block_arg_profiled_type.is_some_and(|pt| pt.is_proc()) {
                     // Guard the Proc and pass it through as the callee frame's
@@ -5679,7 +5732,7 @@ impl Function {
                     _ = args.pop();
                     send_block = Some(BlockHandler::BlockArgProc(guarded));
                     stripped_block_arg = true;
-                    let new_state = self.frame_state(state).with_replaced_args(&args, original_argc);
+                    let new_state = self.frame_state(send_frame_state).with_replaced_args(&args, original_argc);
                     send_frame_state = self.push_insn(block, Insn::Snapshot { state: Box::new(new_state) });
                 } else if self.is_block_param_proxy_or_nil(block_arg, state) && Self::can_forward_frame_block(cme, self.frame_state_iseq(state)) {
                     // Emitted by emit_frame_block() right before the call, after every check that may give up
@@ -5687,7 +5740,7 @@ impl Function {
                     _ = args.pop();
                     send_block = None;
                     stripped_block_arg = true;
-                    let new_state = self.frame_state(state).with_replaced_args(&args, original_argc);
+                    let new_state = self.frame_state(send_frame_state).with_replaced_args(&args, original_argc);
                     send_frame_state = self.push_insn(block, Insn::Snapshot { state: Box::new(new_state) });
                 } else {
                     // Can't prove block arg is nil, a Proc, or the block param proxy
@@ -5700,6 +5753,9 @@ impl Function {
         // Optimized methods(`VM_METHOD_TYPE_OPTIMIZED`) and C methods handle their own argument constraints (e.g., kw_splat for Proc call).
         // Mask out ARGS_BLOCKARG only if we've already handled the nil/Proc block arg case above.
         let mut flags_for_check = if stripped_block_arg { flags & !VM_CALL_ARGS_BLOCKARG } else { flags };
+        if kwrest_hash.is_some() {
+            flags_for_check &= !(VM_CALL_KW_SPLAT | VM_CALL_KW_SPLAT_MUT);
+        }
         if def_type == VM_METHOD_TYPE_ISEQ {
             // Caller splat specialization currently only supports ISEQ callees, so
             // skip the generic splat rejection here and validate its profile below.
@@ -5715,7 +5771,11 @@ impl Function {
             // Only specialize positional-positional calls
             // TODO(max): Handle other kinds of parameter passing
             let iseq = unsafe { get_def_iseq_ptr((*cme).def) };
-            let caller_args = CallerArguments::new(&args, ci);
+            let mut caller_args = CallerArguments::new(&args, ci);
+            if kwrest_hash.is_some() {
+                caller_args.flags &= !(VM_CALL_KW_SPLAT | VM_CALL_KW_SPLAT_MUT);
+                caller_args.kwrest_hash = kwrest_hash;
+            }
             let caller_splat = if let Some(arg_idx) = caller_args.splat_arg_idx {
                 // Count the profile shape for every caller-splat execution;
                 // complex_arg_pass_caller_splat separately tracks fallbacks.
@@ -5734,7 +5794,7 @@ impl Function {
             } else {
                 None
             };
-            let call = self.build_send_direct_args(&caller_args, caller_splat, iseq, has_block)
+            let mut call = self.build_send_direct_args(&caller_args, caller_splat, iseq, has_block)
                 .map_err(|failure| {
                     failure.record(self, block, insn_id, SendDirectFallbackContext::Send);
                     failure.reason
@@ -5743,6 +5803,16 @@ impl Function {
             // Check singleton class assumption first, before emitting other patchpoints
             if !self.assume_no_singleton_classes(block, klass, state) {
                 return Err(SingletonClassSeen);
+            }
+
+            if let Some((kw_splat, kw_type)) = kwrest_guard {
+                let guarded = self.guard_type_recompile(block, kw_splat, kw_type, state, Recompile);
+                for arg in &mut call.args {
+                    match arg {
+                        SendDirectArg::HashCopy(h) | SendDirectArg::Existing(h) if *h == kw_splat => *h = guarded,
+                        _ => {}
+                    }
+                }
             }
 
             if let Some(caller_splat) = caller_splat {
@@ -9317,7 +9387,7 @@ impl Function {
             // Instructions with Hash operands
             Insn::HashAref { hash, .. }
             | Insn::HashAset { hash, .. } => self.assert_subtype(insn_id, hash, types::HashExact),
-            Insn::HashDup { val, .. } => self.assert_subtype(insn_id, val, types::HashExact),
+            Insn::HashDup { val, .. } | Insn::HashCopy { val, .. } => self.assert_subtype(insn_id, val, types::HashExact),
             // Other
             Insn::ObjectAllocClass { class, .. } => {
                 if !class_has_leaf_allocator(class) {

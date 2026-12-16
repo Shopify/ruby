@@ -148,6 +148,7 @@ fn main() {
         .allowlist_function("rb_hash_new")
         .allowlist_function("rb_hash_new_capa")
         .allowlist_function("rb_hash_resurrect")
+        .allowlist_function("rb_hash_dup")
         .allowlist_function("rb_hash_stlike_foreach")
         .allowlist_function("rb_to_hash_type")
         .allowlist_type("st_retval")
