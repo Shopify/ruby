@@ -37,10 +37,8 @@ pub type CallThreshold = u32;
 pub const DEFAULT_INLINE_THRESHOLD: InlineThreshold = 30;
 pub type InlineThreshold = usize;
 
-/// Default --zjit-inline-budget
-/// TODO (nirvdrum 2026-06-25): 200 has proven to strike a good balance between memory usage and
-/// run time performance on ruby-bench, but we should finely tune across more workloads.
-pub const DEFAULT_INLINE_BUDGET: InlineBudget = 200;
+/// Default --zjit-inline-budget (live HIR instructions per caller).
+pub const DEFAULT_INLINE_BUDGET: InlineBudget = 100;
 pub const INLINE_BUDGET_UNLIMITED: InlineBudget = 0;
 pub type InlineBudget = usize;
 

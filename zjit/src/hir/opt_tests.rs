@@ -28416,10 +28416,8 @@ mod hir_opt_tests {
 
     #[test]
     fn test_inline_budget_bounds_binary_call_tree() {
-        // Shaped like ruby-bench's 30k_ifelse: every level calls the next level from both
-        // arms of a branch, so each round of inlining doubles the number of SendDirects.
-        // The budget must stop this well before the whole tree is inlined. Checking only
-        // `num_instructions` against the budget inlines 21 calls here instead of 6.
+        // Shaped like 30k_ifelse (62 calls): the live-instruction budget must stop inlining
+        // well before the whole binary call tree is expanded.
         eval("
             def l5(x) = x
             def l4(x) = x < 1 ? l5(x) : l5(x)
@@ -28436,7 +28434,7 @@ mod hir_opt_tests {
         let inlined = counters.inline_method_count - inline_count_before;
         assert!(counters.inline_reject_budget_exceeded > budget_rejects_before,
             "Expected the budget to reject part of the call tree");
-        assert_eq!(inlined, 6, "Unexpected number of inlined calls under the default budget");
+        assert_eq!(inlined, 11, "Unexpected number of inlined calls under the default budget");
     }
 
     #[test]
@@ -29623,20 +29621,20 @@ mod hir_opt_tests {
           PopInlineFrame
           PatchPoint MethodRedefined(Point@0x1008, ==@0x108e, cme:0x1090)
           PushInlineFrame :==, v85 (0x10b8), num_args=1
-          v192:CShape = LoadField v85, :shape_id@0x1088
-          v193:CShape[0x108d] = GuardBitEquals v192, CShape(0x108d) recompile
-          v194:BasicObject = LoadField v85, :@x@0x108a
+          v196:CShape = LoadField v85, :shape_id@0x1088
+          v197:CShape[0x108d] = GuardBitEquals v196, CShape(0x108d) recompile
+          v198:BasicObject = LoadField v85, :@x@0x108a
           PatchPoint NoEPEscape(==)
           PatchPoint MethodRedefined(Point@0x1008, x@0x10d8, cme:0x10e0)
           PatchPoint MethodRedefined(Integer@0x1108, ==@0x108e, cme:0x1110)
-          v251:Fixnum = GuardType v194, Fixnum recompile
+          v251:Fixnum = GuardType v198, Fixnum recompile
           v253:BoolExact = FixnumEq v251, v47
-          v207:FalseClass = RefineType v253, Falsy
-          CondBranchTest v253, bb19(), bb18(v207)
+          v211:FalseClass = RefineType v253, Falsy
+          CondBranchTest v253, bb19(), bb18(v211)
         bb19():
-          v213:CShape = LoadField v85, :shape_id@0x1088
-          v214:CShape[0x108d] = GuardBitEquals v213, CShape(0x108d) recompile
-          v215:BasicObject = LoadField v85, :@y@0x108c
+          v217:CShape = LoadField v85, :shape_id@0x1088
+          v218:CShape[0x108d] = GuardBitEquals v217, CShape(0x108d) recompile
+          v219:BasicObject = LoadField v85, :@y@0x108c
           PatchPoint NoEPEscape(==)
           PatchPoint NoSingletonClass(Point@0x1008)
           PatchPoint MethodRedefined(Point@0x1008, y@0x1138, cme:0x1140)
@@ -29644,14 +29642,14 @@ mod hir_opt_tests {
           v259:CShape[0x108d] = GuardBitEquals v258, CShape(0x108d) recompile
           v260:BasicObject = LoadField v95, :@y@0x108c
           PatchPoint MethodRedefined(Integer@0x1108, ==@0x108e, cme:0x1110)
-          v263:Fixnum = GuardType v215, Fixnum recompile
+          v263:Fixnum = GuardType v219, Fixnum recompile
           v264:Fixnum = GuardType v260, Fixnum recompile
           v265:BoolExact = FixnumEq v263, v264
           Jump bb18(v265)
-        bb18(v229:BoolExact):
+        bb18(v233:BoolExact):
           PopInlineFrame
           CheckInterrupts
-          Return v229
+          Return v233
         ");
     }
 
