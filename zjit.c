@@ -312,9 +312,75 @@ rb_zjit_new_obj_shape(VALUE flags, size_t alloc_size)
     return (flags & SHAPE_FLAG_MASK) | ((VALUE)shape_id << SHAPE_FLAG_SHIFT);
 }
 
+// Direct-mapped (shape, name) cache of ivar indexes for unspecialized T_OBJECT/class reads.
+// Shapes are never freed and an ivar's index on a shape never changes; used only single-Ractor.
+#define ZJIT_IVAR_CACHE_BITS 12
+struct zjit_ivar_cache_entry {
+    ID id;
+    shape_id_t shape_id;
+    attr_index_t index;
+};
+static struct zjit_ivar_cache_entry zjit_ivar_cache[1 << ZJIT_IVAR_CACHE_BITS];
+
+static inline bool
+zjit_obj_ivar_index(VALUE obj, ID id, VALUE *fields_obj, attr_index_t *index)
+{
+    if (SPECIAL_CONST_P(obj) || rb_multi_ractor_p()) {
+        return false;
+    }
+    switch (BUILTIN_TYPE(obj)) {
+      case T_OBJECT:
+        *fields_obj = ROBJECT_FIELDS_OBJ(obj);
+        break;
+      case T_CLASS:
+      case T_MODULE:
+        if (!rb_class_owned_p(obj) || !RCLASS_PRIME_CLASSEXT_WRITABLE_P(obj) || !(*fields_obj = RCLASS_PRIME_FIELDS_OBJ(obj))) {
+            return false;
+        }
+        break;
+      default:
+        return false;
+    }
+    shape_id_t shape_id = RBASIC_SHAPE_ID(*fields_obj);
+    if (rb_shape_complex_p(shape_id)) {
+        return false;
+    }
+
+    shape_id_t read_shape_id = shape_id & SHAPE_ID_READ_ONLY_MASK;
+    uint32_t hash = (read_shape_id ^ (uint32_t)(id >> 4)) * 2654435761u;
+    struct zjit_ivar_cache_entry *entry = &zjit_ivar_cache[hash >> (32 - ZJIT_IVAR_CACHE_BITS)];
+    if (entry->id != id || entry->shape_id != read_shape_id) {
+        attr_index_t new_index;
+        if (!rb_shape_get_iv_index(shape_id, id, &new_index)) {
+            new_index = ATTR_INDEX_NOT_SET;
+        }
+        *entry = (struct zjit_ivar_cache_entry){ .id = id, .shape_id = read_shape_id, .index = new_index };
+    }
+    *index = entry->index;
+    return true;
+}
+
+VALUE rb_vm_getinstancevariable(const rb_iseq_t *iseq, VALUE obj, ID id, IVC ic);
+
+VALUE
+rb_zjit_getinstancevariable(const rb_iseq_t *iseq, VALUE obj, ID id, IVC ic)
+{
+    VALUE fields_obj;
+    attr_index_t index;
+    if (zjit_obj_ivar_index(obj, id, &fields_obj, &index)) {
+        return index == ATTR_INDEX_NOT_SET ? Qnil : rb_imemo_fields_ptr(fields_obj)[index];
+    }
+    return rb_vm_getinstancevariable(iseq, obj, id, ic);
+}
+
 VALUE
 rb_zjit_defined_ivar(VALUE obj, ID id, VALUE pushval)
 {
+    VALUE fields_obj;
+    attr_index_t index;
+    if (zjit_obj_ivar_index(obj, id, &fields_obj, &index)) {
+        return index == ATTR_INDEX_NOT_SET ? Qnil : pushval;
+    }
     VALUE result = rb_ivar_defined(obj, id);
     return result ? pushval : Qnil;
 }

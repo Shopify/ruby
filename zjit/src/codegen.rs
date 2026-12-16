@@ -1352,7 +1352,7 @@ fn gen_getivar(jit: &mut JITState, asm: &mut Assembler, function: &Function, rec
     // ivar's index in the shape on every call, so give the call an inline cache of its own.
     let ic = if ic.is_null() { new_ivar_cache() } else { ic };
     let iseq = Opnd::Value(state.iseq.into());
-    asm_ccall!(asm, rb_vm_getinstancevariable, iseq, recv, id.0.into(), Opnd::const_ptr(ic))
+    asm_ccall!(asm, rb_zjit_getinstancevariable, iseq, recv, id.0.into(), Opnd::const_ptr(ic))
 }
 
 /// Emit an uncached instance variable store

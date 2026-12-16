@@ -12529,3 +12529,39 @@ fn test_string_and_regexp_match_p() {
     "#), @"[true, false, true, true, false, true, false, false, ArgumentError]");
 }
 
+
+#[test]
+fn test_getivar_megamorphic_object_and_class_shapes() {
+    assert_snapshot!(inspect(r#"
+        class C
+          attr_reader :target
+          def read_iv = @target
+          def def_iv = defined?(@target)
+        end
+        objs = (0..11).map do |i|
+          o = C.new
+          o.instance_variable_set(:"@k#{i}", i)
+          o.instance_variable_set(:@target, i * 10) if i.even?
+          o
+        end
+        mods = (0..11).map do |i|
+          m = i.even? ? Class.new : Module.new
+          m.instance_variable_set(:"@c#{i}", i) if i > 0
+          m.instance_variable_set(:@target, i * 100) if i % 3 == 0
+          m
+        end
+        def read_mod(m) = m.instance_eval { @target }
+        def def_mod(m) = m.instance_eval { defined?(@target) }
+        2.times do
+          objs.each { |o| o.read_iv; o.target; o.def_iv }
+          mods.each { |m| read_mod(m); def_mod(m) }
+        end
+        [
+          objs.map(&:read_iv),
+          objs.map(&:target),
+          objs.map { |o| !!o.def_iv },
+          mods.map { |m| read_mod(m) },
+          mods.map { |m| !!def_mod(m) },
+        ]
+    "#), @"[[0, nil, 20, nil, 40, nil, 60, nil, 80, nil, 100, nil], [0, nil, 20, nil, 40, nil, 60, nil, 80, nil, 100, nil], [true, false, true, false, true, false, true, false, true, false, true, false], [0, nil, nil, 300, nil, nil, 600, nil, nil, 900, nil, nil], [true, false, false, true, false, false, true, false, false, true, false, false]]");
+}
