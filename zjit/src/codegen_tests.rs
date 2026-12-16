@@ -3683,6 +3683,64 @@ fn test_nested_yield_prior_ep_escape_rejected_safely() {
 }
 
 #[test]
+fn test_nested_throw_multiframe_unwind_ensure_tracepoint_and_bounds() {
+    with_inlining(|| {
+        crate::options::enable_zjit_stats();
+        let counters = crate::state::ZJITState::get_counters();
+        let throw_before = counters.inline_throw_count;
+        eval("
+            def nt2_m1(a) = a.each { |x| $nt2_b = binding if $nt2_esc; yield x }
+            def nt2_m2(a, b) = a.each { |x| b.each { |y| yield(x + y) } }
+            def nt2_ens_mid(a, log)
+              a.each { |x| begin; yield x; ensure; log << [:blk, x]; end }
+            ensure
+              log << :mid
+            end
+            def nt2_brk2(a, b) = nt2_m2(a, b) { |v| break v * 10 if v == 12 }
+            def nt2_ret2(a, b) = (nt2_m2(a, b) { |v| return v * 100 if v == 12 }; :none)
+            def nt2_brk1(a) = nt2_m1(a) { |v| break v + 50 if v == 2 }
+            def nt2_ret_ens(a, log)
+              nt2_ens_mid(a, log) { |v| return v * 10 if v == 2 }
+            ensure
+              log << :outer
+            end
+            def nt2_rec(n)
+              return 0 if n <= 0
+              [n].each { |x| yield x }
+              nt2_rec(n - 1) { |v| yield v }
+            end
+            def nt2_call_rec(n) = nt2_rec(n) { |v| break v * 7 if v == 2 }
+            $nt2_esc = false
+            2.times do
+              nt2_brk2([1, 2], [10, 20]); nt2_ret2([1, 2], [10, 20])
+              nt2_brk1([1, 2]); nt2_ret_ens([1, 2, 3], []); nt2_call_rec(5)
+            end
+        ");
+        let exc_before = counters.exit_exception_handler;
+        assert_snapshot!(
+            assert_compiles("[nt2_brk2([1, 2], [10, 20]), nt2_ret2([1, 2], [10, 20]), nt2_brk1([1, 2])]"),
+            @"[120, 1200, 52]"
+        );
+        assert!(counters.inline_throw_count >= throw_before + 3);
+        assert_eq!(counters.exit_exception_handler, exc_before);
+        assert_snapshot!(
+            assert_compiles_allowing_exits("
+                GC.compact
+                log = []; er = nt2_ret_ens([1, 2, 3], log)
+                $nt2_esc = true; es1 = nt2_brk1([1, 2])
+                $nt2_esc = false; es2 = nt2_brk1([1, 2])
+                ev = []
+                tp = TracePoint.new(:return, :b_return) { |t| ev << [t.event, t.method_id] if t.method_id == :nt2_ret2 }
+                tp.enable; tr = nt2_ret2([1, 2], [10, 20]); tp.disable
+                rr = Ractor.new { [nt2_brk2([1, 2], [10, 20]), nt2_ret2([1, 2], [10, 20])] }.value
+                [er, log, es1, es2, tr, ev.include?([:return, :nt2_ret2]), rr, nt2_call_rec(5)]
+            "),
+            @"[20, [[:blk, 1], [:blk, 2], :mid, :outer], 52, 52, 1200, true, [120, 1200], 14]"
+        );
+    });
+}
+
+#[test]
 fn test_send_req_kwreq() {
     assert_snapshot!(inspect("
         def test(a, c:) = [a, c]

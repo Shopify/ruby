@@ -29776,7 +29776,7 @@ mod hir_opt_tests {
         assert!(!big.contains("= InvokeBlock "), "{big}");
 
         let brk = hir_string_with_inlining("ny_outer_break");
-        assert!(brk.contains("PatchPoint NoEPEscape(ny_mid)") && brk.contains("Throw TAG_BREAK"), "{brk}");
+        assert!(brk.contains("PatchPoint NoEPEscape(ny_mid)") && !brk.contains("Throw TAG_BREAK"), "{brk}");
         assert!(!brk.contains("= InvokeBlock "), "{brk}");
 
         let bmeth = hir_string_with_inlining("ny_outer_bmethod");
@@ -29784,6 +29784,52 @@ mod hir_opt_tests {
 
         let proc_hir = hir_string_with_inlining("ny_pass_proc");
         assert!(proc_hir.contains("= InvokeBlock "), "{proc_hir}");
+    }
+
+    #[test]
+    fn test_nested_throw_shortcut_ensure_and_cross_pass_cap() {
+        eval("
+            def nt_two(a, b) = a.each { |x| b.each { |y| yield(x + y) } }
+            def nt_ens(a, log) = a.each { |x| begin; yield x; ensure; log << x; end }
+            def nt_ret(a, b) = (nt_two(a, b) { |v| return v if v > 10 }; 0)
+            def nt_brk_ens(a, log) = nt_ens(a, log) { |v| break v if v > 1 }
+            def nt_one(a) = a.each { |x| yield x }
+            def nt_wrap(a) = nt_one(a) { |v| break v if v > 1 }
+            def nt_cap_many(a)
+              nt_wrap(a) + nt_wrap(a) + nt_wrap(a) + nt_wrap(a) +
+                nt_wrap(a) + nt_wrap(a) + a.each { |v| break v if v > 1 }
+            end
+            eval('def nt_big_nested(a) = (s = 0; nt_one(a) { |v| ' + 's += v; ' * 45 + 'break s if v > 1 }; s)')
+            eval('def nt_big_one(a) = (s = 0; a.each { |v| ' + 's += v; ' * 45 + 'break s if v > 1 }; s)')
+            2.times do
+              nt_ret([1, 2], [10, 20])
+              nt_brk_ens([1, 2], [])
+              nt_cap_many([1, 2])
+              nt_big_nested([1, 2])
+              nt_big_one([1, 2])
+            end
+        ");
+        let ret = hir_string_with_inlining("nt_ret");
+        assert!(!ret.contains("Throw TAG_RETURN") && ret.matches("PopInlineFrame").count() >= 4, "{ret}");
+
+        let ens = hir_string_with_inlining("nt_brk_ens");
+        assert!(ens.contains("Throw TAG_BREAK"), "{ens}");
+
+        let big = hir_string_with_inlining("nt_big_nested");
+        assert!(big.contains("InvokeBlockIseqDirect") && !big.contains("Throw TAG_BREAK"), "{big}");
+
+        let big1 = hir_string_with_inlining("nt_big_one");
+        assert!(!big1.contains("InvokeBlockIseqDirect") && !big1.contains("Throw TAG_BREAK"), "{big1}");
+
+        let iseq = crate::cruby::with_rubyvm(|| get_method_iseq("self", "nt_cap_many"));
+        unsafe { crate::cruby::rb_zjit_profile_disable(iseq) };
+        let mut fun = iseq_to_hir(iseq).unwrap();
+        let old = get_option!(inline_threshold);
+        unsafe { OPTIONS.as_mut().unwrap().inline_threshold = 30; }
+        fun.optimize();
+        unsafe { OPTIONS.as_mut().unwrap().inline_threshold = old; }
+        fun.validate().unwrap();
+        assert_eq!(fun.nested_throw_inlines, MAX_NESTED_THROW_INLINES);
     }
 
     #[test]

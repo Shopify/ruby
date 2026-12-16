@@ -161,8 +161,9 @@ pub struct Options {
     pub max_versions: usize,
 
     /// Per-callee size threshold for inlining, measured as the callee's YARV bytecode size
-    /// (see `get_iseq_encoded_size`). Callees larger than this are rejected by `should_inline`.
-    /// 0 disables inlining entirely.
+    /// (see `get_iseq_encoded_size`). Callees larger than this are rejected by `should_inline`,
+    /// except bounded throwing-block/nested-yield callees (encoded size <= 128, depth < 16,
+    /// non-recursive, at most 16 per Function across all passes). 0 disables inlining entirely.
     ///
     /// Note: this is a different unit than `inline_budget`; see that field's doc comment.
     pub inline_threshold: InlineThreshold,
@@ -170,7 +171,8 @@ pub struct Options {
     /// Per-caller cumulative size budget for inlining, measured as the caller
     /// `Function::num_instructions` at the moment `should_inline` is consulted (during
     /// `inline_methods` inside the `optimize()` fixed-point loop). Once a caller has
-    /// grown past this many HIR instructions, `should_inline` rejects further callees,
+    /// grown past this many HIR instructions, `should_inline` rejects further callees
+    /// (except the bounded throwing-block/nested-yield exception documented on `inline_threshold`),
     /// bounding runaway code-size growth from depth-N inlining (and providing the
     /// optimization fixed-point loop's effective terminating condition).
     /// `INLINE_BUDGET_UNLIMITED` disables the budget.
