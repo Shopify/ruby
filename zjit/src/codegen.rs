@@ -746,7 +746,7 @@ fn gen_insn(cb: &mut CodeBlock, jit: &mut JITState, asm: &mut Assembler, functio
         Insn::StringSetbyteFixnum { string, index, value } => gen_string_setbyte_fixnum(asm, opnd!(string), opnd!(index), opnd!(value)),
         Insn::StringAppend { recv, other, state } => gen_string_append(jit, asm, function, opnd!(recv), opnd!(other), &function.frame_state(*state)),
         Insn::StringAppendCodepoint { recv, other, state } => gen_string_append_codepoint(jit, asm, function, opnd!(recv), opnd!(other), &function.frame_state(*state)),
-        Insn::StringEqual { left, right } => gen_string_equal(asm, opnd!(left), opnd!(right)),
+        Insn::StringEqual { left, right } => gen_string_equal(jit, asm, opnd!(left), opnd!(right)),
         &Insn::LoadFixnum { ptr, num_bytes, byteswap } => gen_load_fixnum(asm, opnd!(ptr), num_bytes, byteswap),
         Insn::StringIntern { val, state } => gen_intern(jit, asm, function, opnd!(val), &function.frame_state(*state)),
         Insn::ToRegexp { opt, values, state } => gen_toregexp(jit, asm, function, *opt, opnds!(values), &function.frame_state(*state)),
@@ -875,8 +875,15 @@ fn gen_insn(cb: &mut CodeBlock, jit: &mut JITState, asm: &mut Assembler, functio
         Insn::BreakPoint => no_output!(asm.breakpoint()),
         Insn::Unreachable => no_output!(asm.abort()),
         &Insn::HashDup { val, state } => { gen_hash_dup(jit, asm, function, val, opnd!(val), &function.frame_state(state)) },
-        &Insn::HashAref { hash, key, state } => { gen_hash_aref(jit, asm, function, opnd!(hash), opnd!(key), &function.frame_state(state)) },
-        &Insn::HashAset { hash, key, val, state } => { no_output!(gen_hash_aset(jit, asm, function, opnd!(hash), opnd!(key), opnd!(val), &function.frame_state(state))) },
+        &Insn::HashAref { hash, key, state } => { gen_hash_aref(jit, asm, function, opnd!(hash), key, opnd!(key), &function.frame_state(state)) },
+        &Insn::HashKeyP { hash, key, state } => { gen_hash_key_p(jit, asm, function, opnd!(hash), key, opnd!(key), &function.frame_state(state)) },
+        &Insn::HashSize { hash } => { gen_hash_size(jit, asm, opnd!(hash)) },
+        &Insn::FiberStorageAref { key, state } => { gen_fiber_storage_aref(jit, asm, function, key, opnd!(key), &function.frame_state(state)) },
+        &Insn::IsInstanceOf { val, class } => { gen_is_instance_of(jit, asm, opnd!(val), opnd!(class)) },
+        &Insn::GetIvarChecked { self_val, id, expected_shape, ivar_index, is_extended, state } => {
+            gen_getivar_checked(jit, asm, function, self_val, opnd!(self_val), id, expected_shape, ivar_index, is_extended, &function.frame_state(state))
+        }
+        &Insn::HashAset { hash, key, val, state } => { no_output!(gen_hash_aset(jit, asm, function, opnd!(hash), key, opnd!(key), val, opnd!(val), &function.frame_state(state))) },
         &Insn::ArrayPush { array, val, state } => { no_output!(gen_array_push(asm, opnd!(array), opnd!(val), &function.frame_state(state))) },
         &Insn::ToNewArray { val, state } => { gen_to_new_array(jit, asm, function, opnd!(val), &function.frame_state(state)) },
         &Insn::ToArray { val, state } => { gen_to_array(jit, asm, function, opnd!(val), &function.frame_state(state)) },
@@ -1342,16 +1349,111 @@ fn new_ivar_cache() -> *const iseq_inline_iv_cache_entry {
 
 /// Emit a generic instance variable lookup
 fn gen_getivar(jit: &mut JITState, asm: &mut Assembler, function: &Function, recv_id: InsnId, recv: Opnd, id: ID, ic: *const iseq_inline_iv_cache_entry, state: &FrameState) -> Opnd {
+    // A call to an attr_reader has no inline cache in the ISEQ. Give it a dedicated inline cache
+    // so both our inline machine-code fast path and rb_vm_getinstancevariable share it.
+    let ic = if ic.is_null() { new_ivar_cache() } else { ic };
+
+    // Fast path: inline runtime IC check for T_OBJECT (non-complex shape).
+    // Layout of rb_getivar_cache (64 bits at *ic):
+    //   byte 0: attr_index_t index (0xff == ATTR_INDEX_NOT_SET)
+    //   bytes 4..8: shape_id_t shape_offset (masked with SHAPE_ID_OFFSET_MASK = 0x7ffff)
+    let hir_block_id = asm.current_block().hir_block_id;
+    let rpo_idx = asm.current_block().rpo_index;
+    let recv_val = asm.load_mem(recv);
+
+    let slow_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let result_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let edge = |target: lir::BlockId| Target::Block(Box::new(lir::BranchEdge { target, args: vec![] }));
+    let result_edge = |v: Opnd| Target::Block(Box::new(lir::BranchEdge { target: result_block, args: vec![v] }));
+
+    if !function.type_of(recv_id).is_subtype(types::HeapBasicObject) {
+        asm.test(recv_val, Opnd::UImm(RUBY_IMMEDIATE_MASK as u64));
+        asm.jnz(jit, edge(slow_block));
+        asm.cmp(recv_val, Opnd::Value(Qfalse));
+        asm.je(jit, edge(slow_block));
+    }
+
+    let flags = asm.load(Opnd::mem(VALUE_BITS, recv_val, RUBY_OFFSET_RBASIC_FLAGS));
+    let shape_id = asm.rshift(flags, Opnd::UImm(RB_SHAPE_FLAG_SHIFT as u64));
+    // Reject complex shapes (bit 26 = SHAPE_ID_FL_COMPLEX)
+    asm.test(shape_id, Opnd::UImm(1u64 << 26));
+    asm.jnz(jit, edge(slow_block));
+
+    let layout = asm.and(shape_id, Opnd::UImm(SHAPE_ID_LAYOUT_MASK as u64));
+    let embedded_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let extended_block = asm.new_block(hir_block_id, false, rpo_idx);
+
+    asm.cmp(layout, Opnd::UImm(SHAPE_ID_LAYOUT_ROBJECT as u64));
+    asm.je(jit, edge(embedded_block));
+    asm.cmp(layout, Opnd::UImm(SHAPE_ID_LAYOUT_EXTENDED as u64));
+    asm.je(jit, edge(extended_block));
+    asm.jmp(edge(slow_block));
+
+    // Embedded RObject path
+    asm.set_current_block(embedded_block);
+    let emb_label = jit.get_label(asm, embedded_block, hir_block_id);
+    asm.write_label(emb_label);
+    let shape_off = asm.and(shape_id, Opnd::UImm(0x7ffff));
+    let ic_ptr = asm.load(Opnd::const_ptr(ic));
+    let packed = asm.load(Opnd::mem(64, ic_ptr, 0));
+    let cached_shape = asm.rshift(packed, Opnd::UImm(32));
+    let cached_shape_off = asm.and(cached_shape, Opnd::UImm(0x7ffff));
+    asm.cmp(shape_off, cached_shape_off);
+    asm.jne(jit, edge(slow_block));
+    let idx = asm.and(packed, Opnd::UImm(0xff));
+    asm.cmp(idx, Opnd::UImm(0xff));
+    asm.je(jit, result_edge(Opnd::Value(Qnil)));
+    let byte_off = asm.lshift(idx, Opnd::UImm(3));
+    let base_ptr = asm.add(recv_val, byte_off);
+    let val = asm.load(Opnd::mem(VALUE_BITS, base_ptr, ROBJECT_OFFSET_AS_ARY));
+    asm.jmp(result_edge(val));
+
+    // Extended RObject / T_DATA with fields_obj at offset 16 (TDATA_OFFSET_FIELDS_OBJ)
+    asm.set_current_block(extended_block);
+    let ext_label = jit.get_label(asm, extended_block, hir_block_id);
+    asm.write_label(ext_label);
+    let obj_type = asm.and(flags, Opnd::UImm(RUBY_T_MASK as u64));
+    asm.cmp(obj_type, Opnd::UImm(RUBY_T_OBJECT as u64));
+    asm.jne(jit, edge(slow_block));
+    let fields_obj = asm.load(Opnd::mem(VALUE_BITS, recv_val, ROBJECT_OFFSET_AS_ARY));
+    let f_flags = asm.load(Opnd::mem(VALUE_BITS, fields_obj, RUBY_OFFSET_RBASIC_FLAGS));
+    let f_shape_id = asm.rshift(f_flags, Opnd::UImm(RB_SHAPE_FLAG_SHIFT as u64));
+    asm.test(f_shape_id, Opnd::UImm(1u64 << 26));
+    asm.jnz(jit, edge(slow_block));
+    let f_shape_off = asm.and(f_shape_id, Opnd::UImm(0x7ffff));
+    let ic_ptr2 = asm.load(Opnd::const_ptr(ic));
+    let packed2 = asm.load(Opnd::mem(64, ic_ptr2, 0));
+    let cached_shape2 = asm.rshift(packed2, Opnd::UImm(32));
+    let cached_shape_off2 = asm.and(cached_shape2, Opnd::UImm(0x7ffff));
+    asm.cmp(f_shape_off, cached_shape_off2);
+    asm.jne(jit, edge(slow_block));
+    let idx2 = asm.and(packed2, Opnd::UImm(0xff));
+    asm.cmp(idx2, Opnd::UImm(0xff));
+    asm.je(jit, result_edge(Opnd::Value(Qnil)));
+    let byte_off2 = asm.lshift(idx2, Opnd::UImm(3));
+    let base_ptr2 = asm.add(fields_obj, byte_off2);
+    let val2 = asm.load(Opnd::mem(VALUE_BITS, base_ptr2, ROBJECT_OFFSET_AS_ARY));
+    asm.jmp(result_edge(val2));
+
+    // Slow path: C fallback populates *ic
+    asm.set_current_block(slow_block);
+    let slow_label = jit.get_label(asm, slow_block, hir_block_id);
+    asm.write_label(slow_label);
     gen_trace_fallback(asm, "getivar");
     if function.type_of(recv_id).could_be(types::Module) {
         // Reading a class or module ivar from a non-owner Ractor raises Ractor::IsolationError.
         gen_prepare_non_leaf_call(jit, asm, function, state);
     }
-    // A call to an attr_reader has no inline cache in the ISEQ. rb_ivar_get() would look up the
-    // ivar's index in the shape on every call, so give the call an inline cache of its own.
-    let ic = if ic.is_null() { new_ivar_cache() } else { ic };
     let iseq = Opnd::Value(state.iseq.into());
-    asm_ccall!(asm, rb_vm_getinstancevariable, iseq, recv, id.0.into(), Opnd::const_ptr(ic))
+    let slow_val = asm_ccall!(asm, rb_vm_getinstancevariable, iseq, recv_val, id.0.into(), Opnd::const_ptr(ic));
+    asm.jmp(result_edge(slow_val));
+
+    asm.set_current_block(result_block);
+    let result_label = jit.get_label(asm, result_block, hir_block_id);
+    asm.write_label(result_label);
+    let param = asm.new_block_param(VALUE_BITS);
+    asm.current_block().add_parameter(param);
+    param
 }
 
 /// Emit an uncached instance variable store
@@ -1510,14 +1612,510 @@ fn gen_hash_dup(
     asm_ccall!(asm, rb_hash_resurrect, val)
 }
 
-fn gen_hash_aref(jit: &mut JITState, asm: &mut Assembler, function: &Function, hash: Opnd, key: Opnd, state: &FrameState) -> lir::Opnd {
-    gen_prepare_non_leaf_call(jit, asm, function, state);
-    asm_ccall!(asm, rb_hash_aref, hash, key)
+unsafe extern "C" {
+    fn rb_hash_has_key(hash: VALUE, key: VALUE) -> VALUE;
+    fn rb_obj_is_instance_of(obj: VALUE, klass: VALUE) -> VALUE;
 }
 
-fn gen_hash_aset(jit: &mut JITState, asm: &mut Assembler, function: &Function, hash: Opnd, key: Opnd, val: Opnd, state: &FrameState) {
+const RUBY_OFFSET_EC_STORAGE: i32 = 96;
+const RUBY_OFFSET_RHASH_ST_NUM_ENTRIES: i32 = 40;
+
+/// Inline unrolled AR-table lookup for Hash#[] and Hash#key?.
+/// Fast-paths small hashes (<= 8 entries, AR table) with Fixnum/StaticSymbol/Nil/True/False
+/// keys (both hit and miss without C call or frame write) and StringExact keys (exact pointer hit
+/// and empty-hash miss). Falls back to rb_hash_aref / rb_hash_has_key otherwise.
+fn gen_hash_lookup_ar_fast(
+    jit: &mut JITState,
+    asm: &mut Assembler,
+    function: &Function,
+    hash: Opnd,
+    key_id: InsnId,
+    key: Opnd,
+    state: &FrameState,
+    is_key_p: bool,
+) -> lir::Opnd {
+    let key_type = function.type_of(key_id);
+    let pure_identity_types = types::Fixnum
+        .union(types::StaticSymbol)
+        .union(types::NilClass)
+        .union(types::TrueClass)
+        .union(types::FalseClass);
+    let key_is_pure_identity = key_type.is_subtype(pure_identity_types);
+    let key_is_string_exact = !key_is_pure_identity && key_type.is_subtype(types::StringExact);
+
+    let hir_block_id = asm.current_block().hir_block_id;
+    let rpo_idx = asm.current_block().rpo_index;
+
+    let hash_val = asm.load_mem(hash);
+    let key_val = asm.load_mem(key);
+
+    let ar_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let miss_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let slow_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let result_block = asm.new_block(hir_block_id, false, rpo_idx);
+
+    let edge = |target: lir::BlockId| Target::Block(Box::new(lir::BranchEdge { target, args: vec![] }));
+    let result_edge = |v: Opnd| Target::Block(Box::new(lir::BranchEdge { target: result_block, args: vec![v] }));
+
+    let flags = asm.load(Opnd::mem(VALUE_BITS, hash_val, RUBY_OFFSET_RBASIC_FLAGS));
+    asm.test(flags, Opnd::UImm(RHASH_ST_TABLE_FLAG as u64));
+    asm.jnz(jit, edge(slow_block));
+
+    if key_is_pure_identity || key_is_string_exact {
+        asm.jmp(edge(ar_block));
+    } else {
+        // compare_by_identity hashes use pure pointer equality for ANY Ruby key (Class, Object, String, etc.)
+        asm.test(flags, Opnd::UImm(RHASH_COMPARE_BY_IDENTITY as u64));
+        asm.jnz(jit, edge(ar_block));
+        // Runtime check: Fixnum (bit 0 == 1) or StaticSymbol (low byte == 0x0c)
+        asm.test(key_val, Opnd::UImm(RUBY_FIXNUM_FLAG as u64));
+        asm.jnz(jit, edge(ar_block));
+        let key_byte = asm.and(key_val, Opnd::UImm(0xff));
+        asm.cmp(key_byte, Opnd::UImm(RUBY_SYMBOL_FLAG as u64));
+        asm.je(jit, edge(ar_block));
+        // Runtime check: exact rb_cString (pointer-equal fstring fast path)
+        let str_chk_block = asm.new_block(hir_block_id, false, rpo_idx);
+        asm.test(key_val, Opnd::UImm(RUBY_IMMEDIATE_MASK as u64));
+        asm.jnz(jit, edge(slow_block));
+        asm.cmp(key_val, Opnd::Value(Qfalse));
+        asm.je(jit, edge(slow_block));
+        asm.jmp(edge(str_chk_block));
+
+        asm.set_current_block(str_chk_block);
+        let str_chk_label = jit.get_label(asm, str_chk_block, hir_block_id);
+        asm.write_label(str_chk_label);
+        let key_klass = asm.load(Opnd::mem(VALUE_BITS, key_val, RUBY_OFFSET_RBASIC_KLASS));
+        asm.cmp(key_klass, Opnd::Value(unsafe { rb_cString }));
+        asm.je(jit, edge(ar_block));
+        asm.jmp(edge(slow_block));
+    }
+
+    // ar_block: scan up to 8 AR-table pairs
+    asm.set_current_block(ar_block);
+    let ar_label = jit.get_label(asm, ar_block, hir_block_id);
+    asm.write_label(ar_label);
+
+    let bound_shifted = asm.and(flags, Opnd::UImm(RHASH_AR_TABLE_BOUND_MASK as u64));
+    let bound = asm.rshift(bound_shifted, Opnd::UImm(RHASH_AR_TABLE_BOUND_SHIFT as u64));
+
+    for i in 0..3usize {
+        let next_block = if i < 2 { Some(asm.new_block(hir_block_id, false, rpo_idx)) } else { None };
+        let hit_block = asm.new_block(hir_block_id, false, rpo_idx);
+
+        asm.cmp(bound, Opnd::UImm(i as u64));
+        asm.je(jit, edge(miss_block));
+
+        let key_offset = RUBY_OFFSET_RHASH_AR_PAIRS + (i as i32) * 2 * SIZEOF_VALUE_I32;
+        let entry_key = asm.load(Opnd::mem(VALUE_BITS, hash_val, key_offset));
+        asm.cmp(entry_key, key_val);
+        asm.je(jit, edge(hit_block));
+        if let Some(nb) = next_block {
+            asm.jmp(edge(nb));
+        } else {
+            asm.cmp(bound, Opnd::UImm(3));
+            asm.je(jit, edge(miss_block));
+            asm.jmp(edge(slow_block));
+        }
+
+        asm.set_current_block(hit_block);
+        let hit_label = jit.get_label(asm, hit_block, hir_block_id);
+        asm.write_label(hit_label);
+        if is_key_p {
+            asm.jmp(result_edge(Opnd::Value(Qtrue)));
+        } else {
+            let val_offset = key_offset + SIZEOF_VALUE_I32;
+            let entry_val = asm.load(Opnd::mem(VALUE_BITS, hash_val, val_offset));
+            asm.jmp(result_edge(entry_val));
+        }
+
+        if let Some(nb) = next_block {
+            asm.set_current_block(nb);
+            let nb_label = jit.get_label(asm, nb, hir_block_id);
+            asm.write_label(nb_label);
+        }
+    }
+
+    // miss_block
+    asm.set_current_block(miss_block);
+    let miss_label = jit.get_label(asm, miss_block, hir_block_id);
+    asm.write_label(miss_label);
+    if key_is_string_exact {
+        // String key missed pointer equality: only definitely absent if bound == 0 or compare_by_identity
+        let miss_absent_block = asm.new_block(hir_block_id, false, rpo_idx);
+        asm.cmp(bound, Opnd::UImm(0));
+        asm.je(jit, edge(miss_absent_block));
+        asm.test(flags, Opnd::UImm(RHASH_COMPARE_BY_IDENTITY as u64));
+        asm.jnz(jit, edge(miss_absent_block));
+        asm.jmp(edge(slow_block));
+        asm.set_current_block(miss_absent_block);
+        let ma_label = jit.get_label(asm, miss_absent_block, hir_block_id);
+        asm.write_label(ma_label);
+    } else if !key_is_pure_identity {
+        // Dynamic key could be a String (non-identity): only definitely absent if bound == 0,
+        // compare_by_identity, Fixnum, or StaticSymbol.
+        let miss_absent_block = asm.new_block(hir_block_id, false, rpo_idx);
+        asm.cmp(bound, Opnd::UImm(0));
+        asm.je(jit, edge(miss_absent_block));
+        asm.test(flags, Opnd::UImm(RHASH_COMPARE_BY_IDENTITY as u64));
+        asm.jnz(jit, edge(miss_absent_block));
+        asm.test(key_val, Opnd::UImm(RUBY_FIXNUM_FLAG as u64));
+        asm.jnz(jit, edge(miss_absent_block));
+        let kb2 = asm.and(key_val, Opnd::UImm(0xff));
+        asm.cmp(kb2, Opnd::UImm(RUBY_SYMBOL_FLAG as u64));
+        asm.je(jit, edge(miss_absent_block));
+        asm.jmp(edge(slow_block));
+        asm.set_current_block(miss_absent_block);
+        let ma_label = jit.get_label(asm, miss_absent_block, hir_block_id);
+        asm.write_label(ma_label);
+    }
+    if is_key_p {
+        asm.jmp(result_edge(Opnd::Value(Qfalse)));
+    } else {
+        asm.test(flags, Opnd::UImm(RHASH_PROC_DEFAULT as u64));
+        asm.jnz(jit, edge(slow_block));
+        let ifnone = asm.load(Opnd::mem(VALUE_BITS, hash_val, RUBY_OFFSET_RHASH_IFNONE));
+        asm.jmp(result_edge(ifnone));
+    }
+
+    // slow_block: C call fallback
+    asm.set_current_block(slow_block);
+    let slow_label = jit.get_label(asm, slow_block, hir_block_id);
+    asm.write_label(slow_label);
     gen_prepare_non_leaf_call(jit, asm, function, state);
-    asm_ccall!(asm, rb_hash_aset, hash, key, val);
+    let slow_res = if is_key_p {
+        asm_ccall!(asm, rb_hash_has_key, hash_val, key_val)
+    } else {
+        asm_ccall!(asm, rb_hash_aref, hash_val, key_val)
+    };
+    asm.jmp(result_edge(slow_res));
+
+    // result_block
+    asm.set_current_block(result_block);
+    let result_label = jit.get_label(asm, result_block, hir_block_id);
+    asm.write_label(result_label);
+    let param = asm.new_block_param(VALUE_BITS);
+    asm.current_block().add_parameter(param);
+    param
+}
+
+fn gen_hash_aref(jit: &mut JITState, asm: &mut Assembler, function: &Function, hash: Opnd, key_id: InsnId, key: Opnd, state: &FrameState) -> lir::Opnd {
+    gen_hash_lookup_ar_fast(jit, asm, function, hash, key_id, key, state, false)
+}
+
+fn gen_hash_key_p(jit: &mut JITState, asm: &mut Assembler, function: &Function, hash: Opnd, key_id: InsnId, key: Opnd, state: &FrameState) -> lir::Opnd {
+    gen_hash_lookup_ar_fast(jit, asm, function, hash, key_id, key, state, true)
+}
+
+fn gen_hash_size(jit: &mut JITState, asm: &mut Assembler, hash: Opnd) -> lir::Opnd {
+    let hir_block_id = asm.current_block().hir_block_id;
+    let rpo_idx = asm.current_block().rpo_index;
+    let hash_val = asm.load_mem(hash);
+    let flags = asm.load(Opnd::mem(VALUE_BITS, hash_val, RUBY_OFFSET_RBASIC_FLAGS));
+
+    let st_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let result_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let edge = |target: lir::BlockId| Target::Block(Box::new(lir::BranchEdge { target, args: vec![] }));
+    let result_edge = |v: Opnd| Target::Block(Box::new(lir::BranchEdge { target: result_block, args: vec![v] }));
+
+    asm.test(flags, Opnd::UImm(RHASH_ST_TABLE_FLAG as u64));
+    asm.jnz(jit, edge(st_block));
+
+    let ar_size = asm.and(flags, Opnd::UImm(RHASH_AR_TABLE_SIZE_MASK as u64));
+    let ar_size = asm.rshift(ar_size, Opnd::UImm(RHASH_AR_TABLE_SIZE_SHIFT as u64));
+    asm.jmp(result_edge(ar_size));
+
+    asm.set_current_block(st_block);
+    let st_label = jit.get_label(asm, st_block, hir_block_id);
+    asm.write_label(st_label);
+    let st_size = asm.load(Opnd::mem(64, hash_val, RUBY_OFFSET_RHASH_ST_NUM_ENTRIES));
+    asm.jmp(result_edge(st_size));
+
+    asm.set_current_block(result_block);
+    let result_label = jit.get_label(asm, result_block, hir_block_id);
+    asm.write_label(result_label);
+    let param = asm.new_block_param(64);
+    asm.current_block().add_parameter(param);
+    param
+}
+
+fn gen_fiber_storage_aref(jit: &mut JITState, asm: &mut Assembler, function: &Function, key_id: InsnId, key: Opnd, state: &FrameState) -> lir::Opnd {
+    let hir_block_id = asm.current_block().hir_block_id;
+    let rpo_idx = asm.current_block().rpo_index;
+    let storage = asm.load(Opnd::mem(VALUE_BITS, EC, RUBY_OFFSET_EC_STORAGE));
+
+    let lookup_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let result_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let edge = |target: lir::BlockId| Target::Block(Box::new(lir::BranchEdge { target, args: vec![] }));
+    let result_edge = |v: Opnd| Target::Block(Box::new(lir::BranchEdge { target: result_block, args: vec![v] }));
+
+    asm.cmp(storage, Opnd::Value(Qnil));
+    asm.je(jit, result_edge(Opnd::Value(Qnil)));
+    asm.jmp(edge(lookup_block));
+
+    asm.set_current_block(lookup_block);
+    let lookup_label = jit.get_label(asm, lookup_block, hir_block_id);
+    asm.write_label(lookup_label);
+    let val = gen_hash_lookup_ar_fast(jit, asm, function, storage, key_id, key, state, false);
+    asm.jmp(result_edge(val));
+
+    asm.set_current_block(result_block);
+    let result_label = jit.get_label(asm, result_block, hir_block_id);
+    asm.write_label(result_label);
+    let param = asm.new_block_param(VALUE_BITS);
+    asm.current_block().add_parameter(param);
+    param
+}
+
+fn gen_getivar_checked(
+    jit: &mut JITState,
+    asm: &mut Assembler,
+    function: &Function,
+    recv_id: InsnId,
+    recv: Opnd,
+    id: ID,
+    expected_shape: ShapeId,
+    ivar_index: attr_index_t,
+    is_extended: bool,
+    state: &FrameState,
+) -> lir::Opnd {
+    let hir_block_id = asm.current_block().hir_block_id;
+    let rpo_idx = asm.current_block().rpo_index;
+    let recv_val = asm.load_mem(recv);
+
+    let fast_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let slow_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let result_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let edge = |target: lir::BlockId| Target::Block(Box::new(lir::BranchEdge { target, args: vec![] }));
+    let result_edge = |v: Opnd| Target::Block(Box::new(lir::BranchEdge { target: result_block, args: vec![v] }));
+
+    // Check heap object
+    if !function.type_of(recv_id).is_subtype(types::HeapBasicObject) {
+        asm.test(recv_val, Opnd::UImm(RUBY_IMMEDIATE_MASK as u64));
+        asm.jnz(jit, edge(slow_block));
+        asm.cmp(recv_val, Opnd::Value(Qfalse));
+        asm.je(jit, edge(slow_block));
+    }
+
+    // Load shape from flags (upper 32 bits)
+    let flags = asm.load(Opnd::mem(VALUE_BITS, recv_val, RUBY_OFFSET_RBASIC_FLAGS));
+    let shape = asm.rshift(flags, Opnd::UImm(RB_SHAPE_FLAG_SHIFT as u64));
+    asm.cmp(shape.with_num_bits(32), Opnd::UImm(expected_shape.0 as u64));
+    asm.je(jit, edge(fast_block));
+    asm.jmp(edge(slow_block));
+
+    asm.set_current_block(fast_block);
+    let fast_label = jit.get_label(asm, fast_block, hir_block_id);
+    asm.write_label(fast_label);
+    let ivar_offset = ROBJECT_OFFSET_AS_ARY + (SIZEOF_VALUE * ivar_index.to_usize()) as i32;
+    let val = if is_extended {
+        let fields_obj = asm.load(Opnd::mem(VALUE_BITS, recv_val, TDATA_OFFSET_FIELDS_OBJ));
+        asm.load(Opnd::mem(VALUE_BITS, fields_obj, ivar_offset))
+    } else {
+        asm.load(Opnd::mem(VALUE_BITS, recv_val, ivar_offset))
+    };
+    asm.jmp(result_edge(val));
+
+    asm.set_current_block(slow_block);
+    let slow_label = jit.get_label(asm, slow_block, hir_block_id);
+    asm.write_label(slow_label);
+    let slow_val = gen_getivar(jit, asm, function, recv_id, recv_val, id, std::ptr::null(), state);
+    asm.jmp(result_edge(slow_val));
+
+    asm.set_current_block(result_block);
+    let result_label = jit.get_label(asm, result_block, hir_block_id);
+    asm.write_label(result_label);
+    let param = asm.new_block_param(VALUE_BITS);
+    asm.current_block().add_parameter(param);
+    param
+}
+
+fn gen_is_instance_of(jit: &mut JITState, asm: &mut Assembler, obj: Opnd, class: Opnd) -> lir::Opnd {
+    let special_const = match class {
+        Opnd::Value(value) if value == unsafe { rb_cNilClass } => Some(Qnil),
+        Opnd::Value(value) if value == unsafe { rb_cTrueClass } => Some(Qtrue),
+        Opnd::Value(value) if value == unsafe { rb_cFalseClass } => Some(Qfalse),
+        _ => None,
+    };
+    if let Some(sc) = special_const {
+        let val = asm.load_mem(obj);
+        asm.cmp(val, sc.into());
+        return asm.csel_e(Qtrue.into(), Qfalse.into());
+    }
+
+    let hir_block_id = asm.current_block().hir_block_id;
+    let rpo_idx = asm.current_block().rpo_index;
+    let val = asm.load_mem(obj);
+    let cls_val = asm.load_mem(class);
+
+    let heap_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let slow_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let result_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let edge = |target: lir::BlockId| Target::Block(Box::new(lir::BranchEdge { target, args: vec![] }));
+    let result_edge = |v: Opnd| Target::Block(Box::new(lir::BranchEdge { target: result_block, args: vec![v] }));
+
+    // Check immediate cases for Integer / Float / Symbol if class is constant
+    match class {
+        Opnd::Value(value) if value == unsafe { rb_cInteger } => {
+            asm.test(val, Opnd::UImm(RUBY_FIXNUM_FLAG as u64));
+            asm.jnz(jit, result_edge(Qtrue.into()));
+        }
+        Opnd::Value(value) if value == unsafe { rb_cFloat } => {
+            let masked = asm.and(val, Opnd::UImm(RUBY_FLONUM_MASK as u64));
+            asm.cmp(masked, Opnd::UImm(RUBY_FLONUM_FLAG as u64));
+            asm.je(jit, result_edge(Qtrue.into()));
+        }
+        Opnd::Value(value) if value == unsafe { rb_cSymbol } => {
+            let byte = asm.and(val, Opnd::UImm(0xff));
+            asm.cmp(byte, Opnd::UImm(RUBY_SYMBOL_FLAG as u64));
+            asm.je(jit, result_edge(Qtrue.into()));
+        }
+        Opnd::Value(_) => {}
+        _ => {
+            // Non-constant class: handle immediates via slow path
+            asm.test(val, Opnd::UImm(RUBY_IMMEDIATE_MASK as u64));
+            asm.jnz(jit, edge(slow_block));
+            asm.cmp(val, Opnd::Value(Qfalse));
+            asm.je(jit, edge(slow_block));
+            asm.jmp(edge(heap_block));
+        }
+    }
+
+    if matches!(class, Opnd::Value(_)) {
+        asm.test(val, Opnd::UImm(RUBY_IMMEDIATE_MASK as u64));
+        asm.jnz(jit, result_edge(Qfalse.into()));
+        asm.cmp(val, Opnd::Value(Qfalse));
+        asm.je(jit, result_edge(Qfalse.into()));
+        asm.jmp(edge(heap_block));
+    }
+
+    asm.set_current_block(heap_block);
+    let heap_label = jit.get_label(asm, heap_block, hir_block_id);
+    asm.write_label(heap_label);
+    let obj_klass = asm.load(Opnd::mem(VALUE_BITS, val, RUBY_OFFSET_RBASIC_KLASS));
+    asm.cmp(obj_klass, cls_val);
+    asm.je(jit, result_edge(Qtrue.into()));
+    // If obj_klass is not a singleton class, definitely false; else fallback to rb_obj_is_instance_of
+    let klass_flags = asm.load(Opnd::mem(VALUE_BITS, obj_klass, RUBY_OFFSET_RBASIC_FLAGS));
+    asm.test(klass_flags, Opnd::UImm(RUBY_FL_SINGLETON as u64));
+    asm.jnz(jit, edge(slow_block));
+    asm.jmp(result_edge(Qfalse.into()));
+
+    asm.set_current_block(slow_block);
+    let slow_label = jit.get_label(asm, slow_block, hir_block_id);
+    asm.write_label(slow_label);
+    let slow_res = asm_ccall!(asm, rb_obj_is_instance_of, val, cls_val);
+    asm.jmp(result_edge(slow_res));
+
+    asm.set_current_block(result_block);
+    let result_label = jit.get_label(asm, result_block, hir_block_id);
+    asm.write_label(result_label);
+    let param = asm.new_block_param(VALUE_BITS);
+    asm.current_block().add_parameter(param);
+    param
+}
+
+fn gen_hash_aset(jit: &mut JITState, asm: &mut Assembler, function: &Function, hash: Opnd, key_id: InsnId, key: Opnd, val_id: InsnId, val: Opnd, state: &FrameState) {
+    let key_type = function.type_of(key_id);
+    let pure_identity_types = types::Fixnum
+        .union(types::StaticSymbol)
+        .union(types::NilClass)
+        .union(types::TrueClass)
+        .union(types::FalseClass);
+    let key_is_pure_identity = key_type.is_subtype(pure_identity_types);
+    let key_is_string_exact = !key_is_pure_identity && key_type.is_subtype(types::StringExact);
+
+    let hir_block_id = asm.current_block().hir_block_id;
+    let rpo_idx = asm.current_block().rpo_index;
+
+    let hash_val = asm.load_mem(hash);
+    let key_val = asm.load_mem(key);
+    let val_opnd = asm.load_mem(val);
+
+    let ar_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let slow_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let done_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let edge = |target: lir::BlockId| Target::Block(Box::new(lir::BranchEdge { target, args: vec![] }));
+
+    let flags = asm.load(Opnd::mem(VALUE_BITS, hash_val, RUBY_OFFSET_RBASIC_FLAGS));
+    // Must be unfrozen AR-table hash
+    asm.test(flags, Opnd::UImm((RHASH_ST_TABLE_FLAG as u64) | (RUBY_FL_FREEZE as u64)));
+    asm.jnz(jit, edge(slow_block));
+
+    if key_is_pure_identity || key_is_string_exact {
+        asm.jmp(edge(ar_block));
+    } else {
+        asm.test(flags, Opnd::UImm(RHASH_COMPARE_BY_IDENTITY as u64));
+        asm.jnz(jit, edge(ar_block));
+        asm.test(key_val, Opnd::UImm(RUBY_FIXNUM_FLAG as u64));
+        asm.jnz(jit, edge(ar_block));
+        let key_byte = asm.and(key_val, Opnd::UImm(0xff));
+        asm.cmp(key_byte, Opnd::UImm(RUBY_SYMBOL_FLAG as u64));
+        asm.je(jit, edge(ar_block));
+        let str_chk_block = asm.new_block(hir_block_id, false, rpo_idx);
+        asm.test(key_val, Opnd::UImm(RUBY_IMMEDIATE_MASK as u64));
+        asm.jnz(jit, edge(slow_block));
+        asm.cmp(key_val, Opnd::Value(Qfalse));
+        asm.je(jit, edge(slow_block));
+        asm.jmp(edge(str_chk_block));
+
+        asm.set_current_block(str_chk_block);
+        let str_chk_label = jit.get_label(asm, str_chk_block, hir_block_id);
+        asm.write_label(str_chk_label);
+        let key_klass = asm.load(Opnd::mem(VALUE_BITS, key_val, RUBY_OFFSET_RBASIC_KLASS));
+        asm.cmp(key_klass, Opnd::Value(unsafe { rb_cString }));
+        asm.je(jit, edge(ar_block));
+        asm.jmp(edge(slow_block));
+    }
+
+    asm.set_current_block(ar_block);
+    let ar_label = jit.get_label(asm, ar_block, hir_block_id);
+    asm.write_label(ar_label);
+
+    let bound_shifted = asm.and(flags, Opnd::UImm(RHASH_AR_TABLE_BOUND_MASK as u64));
+    let bound = asm.rshift(bound_shifted, Opnd::UImm(RHASH_AR_TABLE_BOUND_SHIFT as u64));
+
+    for i in 0..3usize {
+        let next_block = if i < 2 { Some(asm.new_block(hir_block_id, false, rpo_idx)) } else { None };
+        let hit_block = asm.new_block(hir_block_id, false, rpo_idx);
+
+        asm.cmp(bound, Opnd::UImm(i as u64));
+        asm.je(jit, edge(slow_block));
+
+        let key_offset = RUBY_OFFSET_RHASH_AR_PAIRS + (i as i32) * 2 * SIZEOF_VALUE_I32;
+        let entry_key = asm.load(Opnd::mem(VALUE_BITS, hash_val, key_offset));
+        asm.cmp(entry_key, key_val);
+        asm.je(jit, edge(hit_block));
+        if let Some(nb) = next_block {
+            asm.jmp(edge(nb));
+        } else {
+            asm.jmp(edge(slow_block));
+        }
+
+        asm.set_current_block(hit_block);
+        let hit_label = jit.get_label(asm, hit_block, hir_block_id);
+        asm.write_label(hit_label);
+        let val_offset = key_offset + SIZEOF_VALUE_I32;
+        asm.store(Opnd::mem(VALUE_BITS, hash_val, val_offset), val_opnd);
+        gen_write_barrier(jit, asm, hash_val, val_opnd, function.type_of(val_id));
+        asm.jmp(edge(done_block));
+
+        if let Some(nb) = next_block {
+            asm.set_current_block(nb);
+            let nb_label = jit.get_label(asm, nb, hir_block_id);
+            asm.write_label(nb_label);
+        }
+    }
+
+    asm.set_current_block(slow_block);
+    let slow_label = jit.get_label(asm, slow_block, hir_block_id);
+    asm.write_label(slow_label);
+    gen_prepare_non_leaf_call(jit, asm, function, state);
+    asm_ccall!(asm, rb_hash_aset, hash_val, key_val, val_opnd);
+    asm.jmp(edge(done_block));
+
+    asm.set_current_block(done_block);
+    let done_label = jit.get_label(asm, done_block, hir_block_id);
+    asm.write_label(done_label);
 }
 
 fn gen_array_push(asm: &mut Assembler, array: Opnd, val: Opnd, state: &FrameState) {
@@ -2345,8 +2943,121 @@ unsafe extern "C" {
     fn memcpy(dst: *mut c_void, src: *const c_void, n: usize) -> *mut c_void;
 }
 
-fn gen_string_equal(asm: &mut Assembler, left: Opnd, right: Opnd) -> lir::Opnd {
-    asm_ccall!(asm, rb_yarv_str_eql_internal, left, right)
+static STR_LEN_MASKS: [u64; 9] = [
+    0x0000_0000_0000_0000,
+    0x0000_0000_0000_00ff,
+    0x0000_0000_0000_ffff,
+    0x0000_0000_00ff_ffff,
+    0x0000_0000_ffff_ffff,
+    0x0000_00ff_ffff_ffff,
+    0x0000_ffff_ffff_ffff,
+    0x00ff_ffff_ffff_ffff,
+    0xffff_ffff_ffff_ffff,
+];
+
+fn gen_string_equal(jit: &mut JITState, asm: &mut Assembler, left: Opnd, right: Opnd) -> lir::Opnd {
+    let hir_block_id = asm.current_block().hir_block_id;
+    let rpo_idx = asm.current_block().rpo_index;
+    let lhs = asm.load_mem(left);
+    let rhs = asm.load_mem(right);
+
+    let len_check_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let embed_check_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let cmp8_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let cmp16_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let slow_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let result_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let edge = |target: lir::BlockId| Target::Block(Box::new(lir::BranchEdge { target, args: vec![] }));
+    let result_edge = |v: Opnd| Target::Block(Box::new(lir::BranchEdge { target: result_block, args: vec![v] }));
+
+    // Fast path 1: identical object pointer -> Qtrue
+    asm.cmp(lhs, rhs);
+    asm.je(jit, result_edge(Opnd::Value(Qtrue)));
+    asm.jmp(edge(len_check_block));
+
+    // Fast path 2: different byte lengths -> Qfalse
+    asm.set_current_block(len_check_block);
+    let len_label = jit.get_label(asm, len_check_block, hir_block_id);
+    asm.write_label(len_label);
+    let lhs_len = asm.load(Opnd::mem(64, lhs, RUBY_OFFSET_RSTRING_LEN));
+    let rhs_len = asm.load(Opnd::mem(64, rhs, RUBY_OFFSET_RSTRING_LEN));
+    asm.cmp(lhs_len, rhs_len);
+    asm.jne(jit, result_edge(Opnd::Value(Qfalse)));
+    asm.jmp(edge(embed_check_block));
+
+    // Fast path 3: both embedded & same inline encoding -> compare inline for len <= 16!
+    asm.set_current_block(embed_check_block);
+    let embed_label = jit.get_label(asm, embed_check_block, hir_block_id);
+    asm.write_label(embed_label);
+    let lhs_flags = asm.load(Opnd::mem(VALUE_BITS, lhs, RUBY_OFFSET_RBASIC_FLAGS));
+    let rhs_flags = asm.load(Opnd::mem(VALUE_BITS, rhs, RUBY_OFFSET_RBASIC_FLAGS));
+    let both_flags = asm.or(lhs_flags, rhs_flags);
+    asm.test(both_flags, Opnd::UImm(RSTRING_NOEMBED as u64));
+    asm.jnz(jit, edge(slow_block));
+    let lhs_enc = asm.and(lhs_flags, Opnd::UImm(RUBY_ENCODING_MASK as u64));
+    let rhs_enc = asm.and(rhs_flags, Opnd::UImm(RUBY_ENCODING_MASK as u64));
+    asm.cmp(lhs_enc, rhs_enc);
+    asm.jne(jit, edge(slow_block));
+    asm.cmp(lhs_enc, Opnd::UImm(RUBY_ENCODING_MASK as u64));
+    asm.je(jit, edge(slow_block));
+    asm.cmp(lhs_len, Opnd::UImm(0));
+    asm.je(jit, result_edge(Opnd::Value(Qtrue)));
+    asm.cmp(lhs_len, Opnd::UImm(8));
+    asm.jbe(jit, edge(cmp8_block));
+    asm.cmp(lhs_len, Opnd::UImm(16));
+    asm.jbe(jit, edge(cmp16_block));
+    asm.jmp(edge(slow_block));
+
+    // Embedded len 1..8: ((w1 ^ w2) & STR_LEN_MASKS[len]) == 0
+    asm.set_current_block(cmp8_block);
+    let cmp8_label = jit.get_label(asm, cmp8_block, hir_block_id);
+    asm.write_label(cmp8_label);
+    let w1 = asm.load(Opnd::mem(64, lhs, RUBY_OFFSET_RSTRING_AS_ARY));
+    let w2 = asm.load(Opnd::mem(64, rhs, RUBY_OFFSET_RSTRING_AS_ARY));
+    let diff = asm.xor(w1, w2);
+    let tbl_ptr = asm.load(Opnd::const_ptr(STR_LEN_MASKS.as_ptr()));
+    let mask_off = asm.lshift(lhs_len, Opnd::UImm(3));
+    let mask_addr = asm.add(tbl_ptr, mask_off);
+    let mask = asm.load(Opnd::mem(64, mask_addr, 0));
+    let masked = asm.and(diff, mask);
+    asm.cmp(masked, Opnd::UImm(0));
+    let eq8 = asm.csel_e(Opnd::Value(Qtrue), Opnd::Value(Qfalse));
+    asm.jmp(result_edge(eq8));
+
+    // Embedded len 9..16: compare first 8 bytes, then mask second 8 bytes
+    asm.set_current_block(cmp16_block);
+    let cmp16_label = jit.get_label(asm, cmp16_block, hir_block_id);
+    asm.write_label(cmp16_label);
+    let lo1 = asm.load(Opnd::mem(64, lhs, RUBY_OFFSET_RSTRING_AS_ARY));
+    let lo2 = asm.load(Opnd::mem(64, rhs, RUBY_OFFSET_RSTRING_AS_ARY));
+    asm.cmp(lo1, lo2);
+    asm.jne(jit, result_edge(Opnd::Value(Qfalse)));
+    let hi1 = asm.load(Opnd::mem(64, lhs, RUBY_OFFSET_RSTRING_AS_ARY + 8));
+    let hi2 = asm.load(Opnd::mem(64, rhs, RUBY_OFFSET_RSTRING_AS_ARY + 8));
+    let diff2 = asm.xor(hi1, hi2);
+    let rem_len = asm.sub(lhs_len, Opnd::UImm(8));
+    let tbl_ptr2 = asm.load(Opnd::const_ptr(STR_LEN_MASKS.as_ptr()));
+    let mask_off2 = asm.lshift(rem_len, Opnd::UImm(3));
+    let mask_addr2 = asm.add(tbl_ptr2, mask_off2);
+    let mask2 = asm.load(Opnd::mem(64, mask_addr2, 0));
+    let masked2 = asm.and(diff2, mask2);
+    asm.cmp(masked2, Opnd::UImm(0));
+    let eq16 = asm.csel_e(Opnd::Value(Qtrue), Opnd::Value(Qfalse));
+    asm.jmp(result_edge(eq16));
+
+    // Slow path: C equality check
+    asm.set_current_block(slow_block);
+    let slow_label = jit.get_label(asm, slow_block, hir_block_id);
+    asm.write_label(slow_label);
+    let res = asm_ccall!(asm, rb_yarv_str_eql_internal, lhs, rhs);
+    asm.jmp(result_edge(res));
+
+    asm.set_current_block(result_block);
+    let result_label = jit.get_label(asm, result_block, hir_block_id);
+    asm.write_label(result_label);
+    let param = asm.new_block_param(VALUE_BITS);
+    asm.current_block().add_parameter(param);
+    param
 }
 
 /// Compile an array duplication instruction

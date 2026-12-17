@@ -1156,8 +1156,13 @@ pub enum Insn {
     AdjustBounds { index: InsnId, length: InsnId },
 
     HashAref { hash: InsnId, key: InsnId, state: InsnId },
+    HashKeyP { hash: InsnId, key: InsnId, state: InsnId },
+    HashSize { hash: InsnId },
     HashAset { hash: InsnId, key: InsnId, val: InsnId, state: InsnId },
     HashDup { val: InsnId, state: InsnId },
+    FiberStorageAref { key: InsnId, state: InsnId },
+    IsInstanceOf { val: InsnId, class: InsnId },
+    GetIvarChecked { self_val: InsnId, id: ID, expected_shape: ShapeId, ivar_index: attr_index_t, is_extended: bool, state: InsnId },
 
     /// Allocate an instance of the `val` object without calling `#initialize` on it.
     /// This can:
@@ -1717,9 +1722,25 @@ macro_rules! for_each_operand_impl {
                 $visit_one!(*index);
                 $visit_one!(*length);
             }
-            Insn::HashAref { hash, key, state } => {
+            Insn::HashAref { hash, key, state }
+            | Insn::HashKeyP { hash, key, state } => {
                 $visit_one!(*hash);
                 $visit_one!(*key);
+                $visit_one!(*state);
+            }
+            Insn::HashSize { hash } => {
+                $visit_one!(*hash);
+            }
+            Insn::FiberStorageAref { key, state } => {
+                $visit_one!(*key);
+                $visit_one!(*state);
+            }
+            Insn::IsInstanceOf { val, class } => {
+                $visit_one!(*val);
+                $visit_one!(*class);
+            }
+            Insn::GetIvarChecked { self_val, state, .. } => {
+                $visit_one!(*self_val);
                 $visit_one!(*state);
             }
             Insn::HashAset { hash, key, val, state } => {
@@ -1973,8 +1994,13 @@ impl Insn {
             Insn::ArrayLength { .. } => Effect::write(abstract_heaps::Empty),
             Insn::AdjustBounds { .. } => effects::Empty,
             Insn::HashAref { .. } => effects::Any,
+            Insn::HashKeyP { .. } => effects::Any,
+            Insn::HashSize { .. } => Effect::read_write(abstract_heaps::Memory, abstract_heaps::Empty),
             Insn::HashAset { .. } => effects::Any,
             Insn::HashDup { .. } => allocates,
+            Insn::FiberStorageAref { .. } => effects::Any,
+            Insn::IsInstanceOf { .. } => Effect::read_write(abstract_heaps::Memory, abstract_heaps::Empty),
+            Insn::GetIvarChecked { .. } => effects::Any,
             Insn::ObjectAlloc { .. } => effects::Any,
             Insn::ObjectAllocClass { .. } => allocates,
             Insn::Test { .. } => effects::Empty,
@@ -2341,7 +2367,14 @@ impl<'a> std::fmt::Display for InsnPrinter<'a> {
             Insn::ArrayDup { val, .. } => { write!(f, "ArrayDup {val}") }
             Insn::HashDup { val, .. } => { write!(f, "HashDup {val}") }
             Insn::HashAref { hash, key, .. } => { write!(f, "HashAref {hash}, {key}")}
+            Insn::HashKeyP { hash, key, .. } => { write!(f, "HashKeyP {hash}, {key}")}
+            Insn::HashSize { hash } => { write!(f, "HashSize {hash}")}
             Insn::HashAset { hash, key, val, .. } => { write!(f, "HashAset {hash}, {key}, {val}")}
+            Insn::FiberStorageAref { key, .. } => { write!(f, "FiberStorageAref {key}")}
+            Insn::IsInstanceOf { val, class } => { write!(f, "IsInstanceOf {val}, {class}")}
+            Insn::GetIvarChecked { self_val, id, expected_shape, ivar_index, .. } => {
+                write!(f, "GetIvarChecked {self_val}, id={}, shape={}, idx={}", id.0, expected_shape.0, ivar_index)
+            }
             Insn::ObjectAlloc { val, .. } => { write!(f, "ObjectAlloc {val}") }
             &Insn::ObjectAllocClass { class, .. } => {
                 let class_name = get_class_name(class);
@@ -4013,6 +4046,11 @@ impl Function {
             Insn::ArrayLength { .. } => types::CInt64,
             Insn::AdjustBounds { .. } => types::CInt64,
             Insn::HashAref { .. } => types::BasicObject,
+            Insn::HashKeyP { .. } => types::BoolExact,
+            Insn::HashSize { .. } => types::CInt64,
+            Insn::FiberStorageAref { .. } => types::BasicObject,
+            Insn::IsInstanceOf { .. } => types::BoolExact,
+            Insn::GetIvarChecked { .. } => types::BasicObject,
             Insn::NewHash { .. } => types::HashExact,
             Insn::HashDup { .. } => types::HashExact,
             Insn::NewRange { .. } => types::RangeExact,
@@ -5507,10 +5545,22 @@ impl Function {
                             self.push_insn(block, Insn::PatchPoint { invariant: Invariant::MethodRedefined { klass, method: mid, cme: lookup_cme }, state });
 
                             let id = unsafe { get_cme_def_body_attr_id(cme) };
-                            if let Some(profiled_type) = profiled_type {
-                                recv = self.guard_type_recompile(block, recv, Type::from_profiled_type(profiled_type), state, Recompile);
+                            let resolved_profiled_type = if let Some(pt) = profiled_type {
+                                Some(pt)
+                            } else {
+                                match self.resolve_receiver_type_from_profile(recv, state) {
+                                    ReceiverTypeResolution::Monomorphic { profiled_type }
+                                    | ReceiverTypeResolution::SkewedPolymorphic { profiled_type }
+                                    | ReceiverTypeResolution::SkewedMegamorphic { profiled_type } => Some(profiled_type),
+                                    _ => None,
+                                }
+                            };
+                            if let Some(pt) = resolved_profiled_type {
+                                if profiled_type.is_some() {
+                                    recv = self.guard_type_recompile(block, recv, Type::from_profiled_type(pt), state, Recompile);
+                                }
 
-                                let replacement = self.try_emit_optimized_getivar(block, recv, id, profiled_type, state).unwrap_or_else(|counter| {
+                                let replacement = self.try_emit_optimized_getivar(block, recv, id, pt, state).unwrap_or_else(|counter| {
                                     self.count(block, counter);
                                     self.push_insn(block, Insn::GetIvar { self_val: recv, id, ic: std::ptr::null(), state })
                                 });
@@ -6848,10 +6898,25 @@ impl Function {
             return Err(Counter::getivar_fallback_complex);
         }
         if self.policy.no_side_exits {
-            // On the final version, skip GetIvar shape specialization.
-            // iseq_to_hir already generates polymorphic branches with a
-            // GetIvar C call fallback for getinstancevariable, so we don't
-            // need to wrap it again here.
+            // Even when side exits are disallowed, emit a non-exiting inline shape check
+            // that falls back to rb_vm_getinstancevariable on shape mismatch.
+            if !self.assume_ivar_read_ractor_independent(block, profiled_type.shape(), state) {
+                return Err(Counter::getivar_fallback_multi_ractor);
+            }
+            let layout = profiled_type.shape().layout();
+            if matches!(layout, ShapeLayout::RObject | ShapeLayout::Extended) {
+                let mut ivar_index: attr_index_t = 0;
+                if unsafe { rb_shape_get_iv_index(profiled_type.shape().0, id, &mut ivar_index) } {
+                    return Ok(self.push_insn(block, Insn::GetIvarChecked {
+                        self_val,
+                        id,
+                        expected_shape: profiled_type.shape(),
+                        ivar_index,
+                        is_extended: layout == ShapeLayout::Extended,
+                        state,
+                    }));
+                }
+            }
             return Err(Counter::getivar_fallback_no_side_exits);
         }
         if !self.assume_ivar_read_ractor_independent(block, profiled_type.shape(), state) {
@@ -8939,7 +9004,12 @@ impl Function {
             }
             // Instructions with Hash operands
             Insn::HashAref { hash, .. }
+            | Insn::HashKeyP { hash, .. }
+            | Insn::HashSize { hash }
             | Insn::HashAset { hash, .. } => self.assert_subtype(insn_id, hash, types::HashExact),
+            Insn::FiberStorageAref { .. }
+            | Insn::IsInstanceOf { .. }
+            | Insn::GetIvarChecked { .. } => Ok(()),
             Insn::HashDup { val, .. } => self.assert_subtype(insn_id, val, types::HashExact),
             // Other
             Insn::ObjectAllocClass { class, .. } => {

@@ -229,6 +229,7 @@ pub fn init() -> Annotations {
     annotate!(rb_mKernel, "block_given?", inline_kernel_block_given_p);
     annotate!(rb_mKernel, "===", inline_eqq);
     annotate!(rb_mKernel, "is_a?", inline_kernel_is_a_p);
+    annotate!(rb_mKernel, "instance_of?", inline_kernel_instance_of_p, types::BoolExact, no_gc, leaf, elidable);
     annotate!(rb_cString, "bytesize", inline_string_bytesize);
     annotate!(rb_cString, "size", types::Fixnum, no_gc, leaf, elidable);
     annotate!(rb_cString, "length", types::Fixnum, no_gc, leaf, elidable);
@@ -255,8 +256,9 @@ pub fn init() -> Annotations {
     annotate!(rb_cArray, "==", inline_array_eq);
     annotate!(rb_cHash, "[]", inline_hash_aref);
     annotate!(rb_cHash, "[]=", inline_hash_aset);
-    annotate!(rb_cHash, "size", types::Fixnum, no_gc, leaf, elidable);
-    annotate!(rb_cHash, "empty?", types::BoolExact, no_gc, leaf, elidable);
+    annotate!(rb_cHash, "key?", inline_hash_key_p);
+    annotate!(rb_cHash, "size", inline_hash_size, types::Fixnum, no_gc, leaf, elidable);
+    annotate!(rb_cHash, "empty?", inline_hash_empty_p, types::BoolExact, no_gc, leaf, elidable);
     annotate!(rb_cNilClass, "nil?", inline_nilclass_nil_p);
     annotate!(rb_cNilClass, "to_s", inline_nilclass_to_s);
     annotate!(rb_mKernel, "nil?", inline_kernel_nil_p);
@@ -312,6 +314,9 @@ pub fn init() -> Annotations {
     annotate!(rb_cTrueClass, "to_s", inline_trueclass_to_s);
     let thread_singleton = unsafe { rb_singleton_class(rb_cThread) };
     annotate!(thread_singleton, "current", inline_thread_current, types::BasicObject, no_gc, leaf);
+    let fiber_class = unsafe { rb_const_get(rb_cObject, rb_intern2(c"Fiber".as_ptr(), 5)) };
+    let fiber_singleton = unsafe { rb_singleton_class(fiber_class) };
+    annotate!(fiber_singleton, "[]", inline_fiber_aref);
 
     annotate_builtin!(rb_cInteger, "zero?", types::BoolExact);
     annotate_builtin!(rb_cInteger, "even?", types::BoolExact);
@@ -540,11 +545,63 @@ fn inline_hash_aref(fun: &mut hir::Function, block: hir::BlockId, recv: hir::Ins
     // Only optimize exact Hash, not subclasses
     if fun.likely_a(recv, types::HashExact, state) {
         let recv = fun.coerce_to(block, recv, types::HashExact, state);
+        if !fun.assume_bop_not_redefined(block, HASH_REDEFINED_OP_FLAG, BOP_DEFAULT, state) {
+            return None;
+        }
         let result = fun.push_insn(block, hir::Insn::HashAref { hash: recv, key, state });
         Some(result)
     } else {
         None
     }
+}
+
+fn inline_hash_key_p(fun: &mut hir::Function, block: hir::BlockId, recv: hir::InsnId, args: &[hir::InsnId], state: hir::InsnId) -> Option<hir::InsnId> {
+    let &[key] = args else { return None; };
+
+    if fun.likely_a(recv, types::HashExact, state) {
+        let recv = fun.coerce_to(block, recv, types::HashExact, state);
+        let result = fun.push_insn(block, hir::Insn::HashKeyP { hash: recv, key, state });
+        Some(result)
+    } else {
+        None
+    }
+}
+
+fn inline_hash_size(fun: &mut hir::Function, block: hir::BlockId, recv: hir::InsnId, args: &[hir::InsnId], state: hir::InsnId) -> Option<hir::InsnId> {
+    if !args.is_empty() { return None; }
+    if fun.likely_a(recv, types::HashExact, state) {
+        let recv = fun.coerce_to(block, recv, types::HashExact, state);
+        let len = fun.push_insn(block, hir::Insn::HashSize { hash: recv });
+        let boxed = fun.push_insn(block, hir::Insn::BoxFixnum { val: len, state });
+        Some(boxed)
+    } else {
+        None
+    }
+}
+
+fn inline_hash_empty_p(fun: &mut hir::Function, block: hir::BlockId, recv: hir::InsnId, args: &[hir::InsnId], state: hir::InsnId) -> Option<hir::InsnId> {
+    if !args.is_empty() { return None; }
+    if fun.likely_a(recv, types::HashExact, state) {
+        let recv = fun.coerce_to(block, recv, types::HashExact, state);
+        let len = fun.push_insn(block, hir::Insn::HashSize { hash: recv });
+        let zero = fun.push_insn(block, hir::Insn::Const { val: hir::Const::CInt64(0) });
+        let is_zero = fun.push_insn(block, hir::Insn::IsBitEqual { left: len, right: zero });
+        let boxed = fun.push_insn(block, hir::Insn::BoxBool { val: is_zero });
+        Some(boxed)
+    } else {
+        None
+    }
+}
+
+fn inline_fiber_aref(fun: &mut hir::Function, block: hir::BlockId, _recv: hir::InsnId, args: &[hir::InsnId], state: hir::InsnId) -> Option<hir::InsnId> {
+    let &[key] = args else { return None; };
+    if fun.is_a(key, types::StaticSymbol) {
+        if !fun.assume_bop_not_redefined(block, HASH_REDEFINED_OP_FLAG, BOP_DEFAULT, state) {
+            return None;
+        }
+        return Some(fun.push_insn(block, hir::Insn::FiberStorageAref { key, state }));
+    }
+    None
 }
 
 fn inline_hash_aset(fun: &mut hir::Function, block: hir::BlockId, recv: hir::InsnId, args: &[hir::InsnId], state: hir::InsnId) -> Option<hir::InsnId> {
@@ -1214,6 +1271,19 @@ fn inline_kernel_is_a_p(fun: &mut hir::Function, block: hir::BlockId, recv: hir:
     if fun.is_a(other, types::Class) {
         let result = fun.push_insn(block, hir::Insn::IsA { val: recv, class: other });
         return Some(result);
+    }
+    None
+}
+
+fn inline_kernel_instance_of_p(fun: &mut hir::Function, block: hir::BlockId, recv: hir::InsnId, args: &[hir::InsnId], _state: hir::InsnId) -> Option<hir::InsnId> {
+    let &[other] = args else { return None; };
+    if fun.is_a(other, types::Class) {
+        if let (Some(recv_class), Some(target_class)) = (fun.type_of(recv).runtime_exact_ruby_class(), fun.type_of(other).ruby_object()) {
+            let real_class = unsafe { rb_class_real(recv_class) };
+            let val = if real_class == target_class { Qtrue } else { Qfalse };
+            return Some(fun.push_insn(block, hir::Insn::Const { val: hir::Const::Value(val) }));
+        }
+        return Some(fun.push_insn(block, hir::Insn::IsInstanceOf { val: recv, class: other }));
     }
     None
 }

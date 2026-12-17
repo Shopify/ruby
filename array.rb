@@ -356,5 +356,50 @@ class Array
         alias detect find
       end
     end
+
+    if Primitive.rb_builtin_basic_definition_p(:include?)
+      undef :include?
+
+      def include?(val) # :nodoc:
+        Primitive.attr! :always_inline, :c_trace, :without_interrupts
+
+        i = 0
+        until Primitive.rb_builtin_ary_at_end(i)
+          el = Primitive.rb_builtin_ary_at(i)
+          return true if el.equal?(val) || el == val
+          i = Primitive.rb_builtin_fixnum_inc(i)
+        end
+        false
+      end
+    end
+
+    if Primitive.rb_builtin_basic_definition_p(:any?)
+      undef :any?
+
+      def any?(pattern = (pattern_omitted = true; nil)) # :nodoc:
+        Primitive.attr! :inline_block, :always_inline, :c_trace, :without_interrupts
+
+        i = 0
+        if pattern_omitted
+          if defined?(yield)
+            until Primitive.rb_builtin_ary_at_end(i)
+              return true if yield(Primitive.rb_builtin_ary_at(i))
+              i = Primitive.rb_builtin_fixnum_inc(i)
+            end
+          else
+            until Primitive.rb_builtin_ary_at_end(i)
+              return true if Primitive.rb_builtin_ary_at(i)
+              i = Primitive.rb_builtin_fixnum_inc(i)
+            end
+          end
+        else
+          until Primitive.rb_builtin_ary_at_end(i)
+            return true if pattern === Primitive.rb_builtin_ary_at(i)
+            i = Primitive.rb_builtin_fixnum_inc(i)
+          end
+        end
+        false
+      end
+    end
   end
 end
