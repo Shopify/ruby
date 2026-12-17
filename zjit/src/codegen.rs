@@ -973,7 +973,7 @@ fn gen_insn(cb: &mut CodeBlock, jit: &mut JITState, asm: &mut Assembler, functio
         Insn::StringSetbyteFixnum { string, index, value } => gen_string_setbyte_fixnum(asm, opnd!(string), opnd!(index), opnd!(value)),
         Insn::StringAppend { recv, other, state } => gen_string_append(jit, asm, function, opnd!(recv), opnd!(other), &function.frame_state(*state)),
         Insn::StringAppendCodepoint { recv, other, state } => gen_string_append_codepoint(jit, asm, function, opnd!(recv), opnd!(other), &function.frame_state(*state)),
-        Insn::StringEqual { left, right } => gen_string_equal(asm, opnd!(left), opnd!(right)),
+        Insn::StringEqual { left, right } => gen_string_equal(jit, asm, opnd!(left), opnd!(right)),
         Insn::RegexpMatchP { regexp, string, state } => gen_regexp_match_p(jit, asm, function, opnd!(regexp), opnd!(string), &function.frame_state(*state)),
         &Insn::LoadFixnum { ptr, num_bytes, byteswap } => gen_load_fixnum(asm, opnd!(ptr), num_bytes, byteswap),
         Insn::StringIntern { val, state } => gen_intern(jit, asm, function, opnd!(val), &function.frame_state(*state)),
@@ -3240,8 +3240,37 @@ fn gen_regexp_match_p(
     asm_ccall!(asm, rb_reg_match_p, regexp, string, Opnd::Imm(0))
 }
 
-fn gen_string_equal(asm: &mut Assembler, left: Opnd, right: Opnd) -> lir::Opnd {
-    asm_ccall!(asm, rb_yarv_str_eql_internal, left, right)
+fn gen_string_equal(jit: &mut JITState, asm: &mut Assembler, left: Opnd, right: Opnd) -> lir::Opnd {
+    let hir_block_id = asm.current_block().hir_block_id;
+    let rpo_idx = asm.current_block().rpo_index;
+    let slow_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let done_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let done_edge = |val| Target::Block(Box::new(lir::BranchEdge { target: done_block, args: vec![val] }));
+
+    asm_comment!(asm, "String#== identity & length fast path");
+    let left_val = asm.load_mem(left);
+    let right_val = asm.load_mem(right);
+    asm.cmp(left_val, right_val);
+    asm.je(jit, done_edge(Qtrue.into()));
+
+    let left_len = asm.load(Opnd::mem(VALUE_BITS, left_val, RUBY_OFFSET_RSTRING_LEN));
+    let right_len = asm.load(Opnd::mem(VALUE_BITS, right_val, RUBY_OFFSET_RSTRING_LEN));
+    asm.cmp(left_len, right_len);
+    asm.jne(jit, done_edge(Qfalse.into()));
+    asm.jmp(Target::Block(Box::new(lir::BranchEdge { target: slow_block, args: vec![] })));
+
+    asm.set_current_block(slow_block);
+    let label = jit.get_label(asm, slow_block, hir_block_id);
+    asm.write_label(label);
+    let slow_val = asm_ccall!(asm, rb_yarv_str_eql_internal, left_val, right_val);
+    asm.jmp(done_edge(slow_val));
+
+    asm.set_current_block(done_block);
+    let label = jit.get_label(asm, done_block, hir_block_id);
+    asm.write_label(label);
+    let result = asm.new_block_param(VALUE_BITS);
+    asm.current_block().add_parameter(result);
+    result
 }
 
 /// Compile an array duplication instruction
