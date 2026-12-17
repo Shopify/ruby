@@ -6177,26 +6177,6 @@ gc_sweep_continue(rb_objspace_t *objspace, rb_heap_t *sweep_heap)
     gc_sweeping_exit(objspace);
 }
 
-static void
-gc_sweep_step_for_malloc(rb_objspace_t *objspace)
-{
-    GC_ASSERT(is_lazy_sweeping(objspace));
-
-    unsigned int lock_lev;
-    gc_enter(objspace, gc_enter_event_continue, &lock_lev);
-
-    gc_sweeping_enter(objspace);
-
-    for (int i = 0; i < HEAP_COUNT; i++) {
-        rb_heap_t *heap = &heaps[i];
-        gc_sweep_step(objspace, heap);
-    }
-
-    gc_sweeping_exit(objspace);
-
-    gc_exit(objspace, gc_enter_event_continue, &lock_lev);
-}
-
 static bool gc_global_pointer_to_heap_p(const void *ptr);
 
 VALUE
@@ -12131,7 +12111,7 @@ objspace_malloc_increase_body(rb_objspace_t *objspace, void *mem, size_t new_siz
       retry:
         if (malloc_increase > malloc_limit && ruby_native_thread_p() && !dont_gc_val() && !rb_gc_gc_disabled_global_p()) {
             if (ruby_thread_has_gvl_p() && is_lazy_sweeping(objspace)) {
-                gc_sweep_step_for_malloc(objspace); /* sweeping frees may reduce malloc_increase */
+                gc_rest(objspace);
                 goto retry;
             }
             garbage_collect_with_gvl(objspace, GPR_FLAG_MALLOC);
