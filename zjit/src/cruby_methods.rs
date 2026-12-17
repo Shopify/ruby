@@ -263,6 +263,11 @@ pub fn init() -> Annotations {
     annotate!(rb_cArray, "==", inline_array_eq);
     annotate!(rb_cHash, "[]", inline_hash_aref);
     annotate!(rb_cHash, "[]=", inline_hash_aset);
+    annotate!(rb_cHash, "key?", inline_hash_has_key, types::BoolExact);
+    annotate!(rb_cHash, "has_key?", inline_hash_has_key, types::BoolExact);
+    annotate!(rb_cHash, "include?", inline_hash_has_key, types::BoolExact);
+    annotate!(rb_cHash, "member?", inline_hash_has_key, types::BoolExact);
+    annotate!(rb_cHash, "fetch", inline_hash_fetch);
     annotate!(rb_cHash, "size", types::Fixnum, no_gc, leaf, elidable);
     annotate!(rb_cHash, "empty?", types::BoolExact, no_gc, leaf, elidable);
     annotate!(rb_cNilClass, "nil?", inline_nilclass_nil_p);
@@ -637,6 +642,30 @@ fn inline_hash_aset(fun: &mut hir::Function, block: hir::BlockId, recv: hir::Ins
         let _ = fun.push_insn(block, hir::Insn::HashAset { hash: recv, key, val, state });
         // Hash#[]= returns the value, not the hash
         Some(val)
+    } else {
+        None
+    }
+}
+
+fn inline_hash_has_key(fun: &mut hir::Function, block: hir::BlockId, recv: hir::InsnId, args: &[hir::InsnId], state: hir::InsnId) -> Option<hir::InsnId> {
+    let &[key] = args else { return None; };
+    if fun.likely_a(recv, types::HashExact, state) {
+        let recv = fun.coerce_to(block, recv, types::HashExact, state);
+        Some(fun.push_insn(block, hir::Insn::HashHasKey { hash: recv, key, state }))
+    } else {
+        None
+    }
+}
+
+fn inline_hash_fetch(fun: &mut hir::Function, block: hir::BlockId, recv: hir::InsnId, args: &[hir::InsnId], state: hir::InsnId) -> Option<hir::InsnId> {
+    let (key, default) = match *args {
+        [key] => (key, None),
+        [key, default] => (key, Some(default)),
+        _ => return None,
+    };
+    if fun.likely_a(recv, types::HashExact, state) {
+        let recv = fun.coerce_to(block, recv, types::HashExact, state);
+        Some(fun.push_insn(block, hir::Insn::HashFetch { hash: recv, key, default, state }))
     } else {
         None
     }

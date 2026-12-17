@@ -1246,6 +1246,8 @@ pub enum Insn {
 
     HashAref { hash: InsnId, key: InsnId, state: InsnId },
     HashAset { hash: InsnId, key: InsnId, val: InsnId, state: InsnId },
+    HashHasKey { hash: InsnId, key: InsnId, state: InsnId },
+    HashFetch { hash: InsnId, key: InsnId, default: Option<InsnId>, state: InsnId },
     HashDup { val: InsnId, state: InsnId },
     HashCopy { val: InsnId, state: InsnId },
 
@@ -1838,9 +1840,18 @@ macro_rules! for_each_operand_impl {
                 $visit_one!(*index);
                 $visit_one!(*length);
             }
-            Insn::HashAref { hash, key, state } => {
+            Insn::HashAref { hash, key, state }
+            | Insn::HashHasKey { hash, key, state } => {
                 $visit_one!(*hash);
                 $visit_one!(*key);
+                $visit_one!(*state);
+            }
+            Insn::HashFetch { hash, key, default, state } => {
+                $visit_one!(*hash);
+                $visit_one!(*key);
+                if let Some(default) = default {
+                    $visit_one!(*default);
+                }
                 $visit_one!(*state);
             }
             Insn::HashAset { hash, key, val, state } => {
@@ -2097,6 +2108,8 @@ impl Insn {
             Insn::AdjustBounds { .. } => effects::Empty,
             Insn::HashAref { .. } => effects::Any,
             Insn::HashAset { .. } => effects::Any,
+            Insn::HashHasKey { .. } => effects::Any,
+            Insn::HashFetch { .. } => effects::Any,
             Insn::HashDup { .. } | Insn::HashCopy { .. } => allocates,
             Insn::ObjectAlloc { .. } => effects::Any,
             Insn::ObjectAllocClass { .. } => allocates,
@@ -2481,6 +2494,9 @@ impl<'a> std::fmt::Display for InsnPrinter<'a> {
             Insn::HashCopy { val, .. } => { write!(f, "HashCopy {val}") }
             Insn::HashAref { hash, key, .. } => { write!(f, "HashAref {hash}, {key}")}
             Insn::HashAset { hash, key, val, .. } => { write!(f, "HashAset {hash}, {key}, {val}")}
+            Insn::HashHasKey { hash, key, .. } => { write!(f, "HashHasKey {hash}, {key}")}
+            Insn::HashFetch { hash, key, default: Some(d), .. } => { write!(f, "HashFetch {hash}, {key}, {d}")}
+            Insn::HashFetch { hash, key, default: None, .. } => { write!(f, "HashFetch {hash}, {key}")}
             Insn::ObjectAlloc { val, .. } => { write!(f, "ObjectAlloc {val}") }
             &Insn::ObjectAllocClass { class, .. } => {
                 let class_name = get_class_name(class);
@@ -4228,6 +4244,8 @@ impl Function {
             Insn::ArrayLength { .. } => types::CInt64,
             Insn::AdjustBounds { .. } => types::CInt64,
             Insn::HashAref { .. } => types::BasicObject,
+            Insn::HashHasKey { .. } => types::BoolExact,
+            Insn::HashFetch { .. } => types::BasicObject,
             Insn::NewHash { .. } => types::HashExact,
             Insn::HashDup { .. } | Insn::HashCopy { .. } => types::HashExact,
             Insn::NewRange { .. } => types::RangeExact,
@@ -8996,6 +9014,28 @@ impl Function {
                             _ => insn_id,
                         }
                     }
+                    &Insn::HashHasKey { hash, key, .. } => {
+                        match (self.type_of(hash).ruby_object(), self.type_of(key).ruby_object()) {
+                            (Some(hash_obj), Some(key_obj)) if hash_obj.is_frozen() => {
+                                match static_symbol_hash_lookup(hash_obj, key_obj) {
+                                    Some(_) => self.new_insn(Insn::Const { val: Const::Value(Qtrue) }),
+                                    None => insn_id,
+                                }
+                            }
+                            _ => insn_id,
+                        }
+                    }
+                    &Insn::HashFetch { hash, key, .. } => {
+                        match (self.type_of(hash).ruby_object(), self.type_of(key).ruby_object()) {
+                            (Some(hash_obj), Some(key_obj)) if hash_obj.is_frozen() => {
+                                match static_symbol_hash_lookup(hash_obj, key_obj) {
+                                    Some(val) => self.new_insn(Insn::Const { val: Const::Value(val) }),
+                                    None => insn_id,
+                                }
+                            }
+                            _ => insn_id,
+                        }
+                    }
                     &Insn::AdjustBounds { index, length } => {
                         // If index is known nonnegative, then we don't need to adjust bounds.
                         if self.type_of(index).known_nonnegative() {
@@ -10330,7 +10370,9 @@ impl Function {
             }
             // Instructions with Hash operands
             Insn::HashAref { hash, .. }
-            | Insn::HashAset { hash, .. } => self.assert_subtype(insn_id, hash, types::HashExact),
+            | Insn::HashAset { hash, .. }
+            | Insn::HashHasKey { hash, .. }
+            | Insn::HashFetch { hash, .. } => self.assert_subtype(insn_id, hash, types::HashExact),
             Insn::HashDup { val, .. } | Insn::HashCopy { val, .. } => self.assert_subtype(insn_id, val, types::HashExact),
             // Other
             Insn::ObjectAllocClass { class, .. } => {

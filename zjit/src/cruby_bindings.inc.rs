@@ -2255,6 +2255,9 @@ unsafe extern "C" {
     pub fn rb_hash_dup(hash: VALUE) -> VALUE;
     pub fn rb_hash_aref(hash: VALUE, key: VALUE) -> VALUE;
     pub fn rb_hash_aset(hash: VALUE, key: VALUE, val: VALUE) -> VALUE;
+    pub fn rb_hash_has_key(hash: VALUE, key: VALUE) -> VALUE;
+    pub fn rb_hash_fetch(hash: VALUE, key: VALUE) -> VALUE;
+    pub fn rb_zjit_hash_fetch_default(hash: VALUE, key: VALUE, default_val: VALUE) -> VALUE;
     pub fn rb_hash_bulk_insert(argc: rb_len_t, argv: *const VALUE, hash: VALUE);
     pub fn rb_obj_is_proc(recv: VALUE) -> VALUE;
     pub fn rb_protect(

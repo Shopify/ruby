@@ -87,6 +87,16 @@ rb_zjit_class_superclass_depth(VALUE klass)
     return RCLASS_SUPERCLASS_DEPTH(klass);
 }
 
+VALUE
+rb_zjit_hash_fetch_default(VALUE hash, VALUE key, VALUE default_val)
+{
+    st_data_t val;
+    if (rb_hash_stlike_lookup(hash, key, &val)) {
+        return (VALUE)val;
+    }
+    return default_val;
+}
+
 // Special JITFrame used by all C method calls. We don't control the native
 // stack layout for C frames, so cfp->jit_return points at this static frame
 // via the ZJIT_JIT_RETURN_C_FRAME sentinel instead of a per-call allocation.
