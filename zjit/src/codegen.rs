@@ -3112,6 +3112,63 @@ fn gen_is_a(jit: &mut JITState, asm: &mut Assembler, obj: Opnd, class: Opnd) -> 
         let param = asm.new_block_param(VALUE_BITS);
         asm.current_block().add_parameter(param);
         param
+    } else if let Opnd::Value(target_class) = class {
+        if !target_class.special_const_p() && target_class.builtin_type() == RUBY_T_CLASS {
+            // Any constant T_CLASS can be checked inline using RCLASS_SUPERCLASSES[depth] == target_class.
+            // BasicObject matches every Ruby value; Object matches all immediates plus heap objects
+            // inheriting from Object; Numeric is left to rb_obj_is_kind_of (Fixnum/Flonum + Bignum/etc.);
+            // all other non-immediate classes (Struct, Time, user classes, etc.) never match immediates.
+            if target_class == unsafe { rb_cBasicObject } {
+                return Qtrue.into();
+            }
+            let is_object = target_class == unsafe { rb_cObject };
+            let is_numeric = target_class == unsafe { rb_cNumeric };
+            if !is_numeric {
+                asm_comment!(asm, "IsA by superclass table {}", get_class_name(target_class));
+                let hir_block_id = asm.current_block().hir_block_id;
+                let rpo_idx = asm.current_block().rpo_index;
+                let result_block = asm.new_block(hir_block_id, false, rpo_idx);
+                let result_edge = |v| Target::Block(Box::new(lir::BranchEdge {
+                    target: result_block,
+                    args: vec![v],
+                }));
+
+                let val = asm.load_mem(obj);
+                let imm_result: Opnd = if is_object { Qtrue.into() } else { Qfalse.into() };
+                asm.test(val, Opnd::UImm(RUBY_IMMEDIATE_MASK as u64));
+                asm.jnz(jit, result_edge(imm_result));
+                asm.cmp(val, Qfalse.into());
+                asm.je(jit, result_edge(imm_result));
+
+                // Heap object: load CLASS_OF(obj)
+                let cl = asm.load(Opnd::mem(VALUE_BITS, val, RUBY_OFFSET_RBASIC_KLASS));
+                let target_val = asm.load(Opnd::Value(target_class));
+                asm.cmp(cl, target_val);
+                asm.je(jit, result_edge(Qtrue.into()));
+
+                // class_search_class_ancestor(cl, target_class)
+                let target_depth = unsafe { rb_zjit_class_superclass_depth(target_class) };
+                let depth_offset = unsafe { rb_zjit_runtime_offsets.rclass_superclass_depth };
+                let superclasses_offset = unsafe { rb_zjit_runtime_offsets.rclass_superclasses };
+                let cl_depth = asm.load(Opnd::mem(16, cl, depth_offset));
+                asm.cmp(cl_depth, Opnd::UImm(target_depth as u64));
+                asm.jbe(jit, result_edge(Qfalse.into()));
+
+                let superclasses = asm.load(Opnd::mem(VALUE_BITS, cl, superclasses_offset));
+                let ancestor = asm.load(Opnd::mem(VALUE_BITS, superclasses, (target_depth as i32) * SIZEOF_VALUE_I32));
+                asm.cmp(ancestor, target_val);
+                let result = asm.csel_e(Qtrue.into(), Qfalse.into());
+                asm.jmp(result_edge(result));
+
+                asm.set_current_block(result_block);
+                let label = jit.get_label(asm, result_block, hir_block_id);
+                asm.write_label(label);
+                let param = asm.new_block_param(VALUE_BITS);
+                asm.current_block().add_parameter(param);
+                return param;
+            }
+        }
+        asm_ccall!(asm, rb_obj_is_kind_of, obj, class)
     } else {
         asm_ccall!(asm, rb_obj_is_kind_of, obj, class)
     }

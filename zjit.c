@@ -71,11 +71,21 @@ enum zjit_struct_offsets {
 struct rb_zjit_runtime_offsets {
     int32_t ractor_newobj_cache;
     int32_t ractor_objspace;
+    int32_t rclass_superclass_depth;
+    int32_t rclass_superclasses;
 };
 const struct rb_zjit_runtime_offsets rb_zjit_runtime_offsets = {
     .ractor_newobj_cache = offsetof(rb_ractor_t, newobj_cache),
     .ractor_objspace = offsetof(rb_ractor_t, objspace),
+    .rclass_superclass_depth = offsetof(struct RClass_and_rb_classext_t, classext.superclass_depth),
+    .rclass_superclasses = offsetof(struct RClass_and_rb_classext_t, classext.superclasses),
 };
+
+uint16_t
+rb_zjit_class_superclass_depth(VALUE klass)
+{
+    return RCLASS_SUPERCLASS_DEPTH(klass);
+}
 
 // Special JITFrame used by all C method calls. We don't control the native
 // stack layout for C frames, so cfp->jit_return points at this static frame

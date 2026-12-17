@@ -2114,6 +2114,8 @@ pub type zjit_struct_offsets = u32;
 pub struct rb_zjit_runtime_offsets {
     pub ractor_newobj_cache: i32,
     pub ractor_objspace: i32,
+    pub rclass_superclass_depth: i32,
+    pub rclass_superclasses: i32,
 }
 pub const RSTRUCT_EMBED_LEN_MASK: ruby_rstruct_flags = 1040384;
 pub const RSTRUCT_EMBED_LEN_SHIFT: ruby_rstruct_flags = 13;
@@ -2473,6 +2475,7 @@ unsafe extern "C" {
     );
     pub fn rb_zjit_print_exception();
     pub fn rb_zjit_singleton_class_p(klass: VALUE) -> bool;
+    pub fn rb_zjit_class_superclass_depth(klass: VALUE) -> u16;
     pub fn rb_zjit_iclass_for_refinement_p(iclass: VALUE) -> bool;
     pub fn rb_zjit_cached_cme(recv: VALUE, mid_sym: VALUE) -> *const rb_callable_method_entry_t;
     pub fn rb_zjit_call_data_cme(cd: *const rb_call_data) -> *const rb_callable_method_entry_t;
