@@ -1110,7 +1110,7 @@ fn gen_insn(cb: &mut CodeBlock, jit: &mut JITState, asm: &mut Assembler, functio
         Insn::Unreachable => no_output!(asm.abort()),
         &Insn::HashDup { val, state } => { gen_hash_dup(jit, asm, function, val, opnd!(val), &function.frame_state(state)) },
         &Insn::HashCopy { val, state } => { gen_hash_copy(asm, opnd!(val), &function.frame_state(state)) },
-        &Insn::HashAref { hash, key, state } => { gen_hash_aref(jit, asm, function, opnd!(hash), opnd!(key), &function.frame_state(state)) },
+        &Insn::HashAref { hash, key, state } => { gen_hash_aref(jit, asm, function, opnd!(hash), opnd!(key), function.type_of(key), &function.frame_state(state)) },
         &Insn::HashAset { hash, key, val, state } => { no_output!(gen_hash_aset(jit, asm, function, opnd!(hash), opnd!(key), opnd!(val), &function.frame_state(state))) },
         &Insn::ArrayPush { array, val, state } => { no_output!(gen_array_push(jit, asm, opnd!(array), opnd!(val), function.type_of(val), &function.frame_state(state))) },
         &Insn::ToNewArray { val, state } => { gen_to_new_array(jit, asm, function, opnd!(val), &function.frame_state(state)) },
@@ -1733,9 +1733,98 @@ fn gen_hash_copy(asm: &mut Assembler, val: Opnd, state: &FrameState) -> lir::Opn
     asm_ccall!(asm, rb_hash_dup, val)
 }
 
-fn gen_hash_aref(jit: &mut JITState, asm: &mut Assembler, function: &Function, hash: Opnd, key: Opnd, state: &FrameState) -> lir::Opnd {
+fn gen_hash_aref(jit: &mut JITState, asm: &mut Assembler, function: &Function, hash: Opnd, key: Opnd, key_type: Type, state: &FrameState) -> lir::Opnd {
+    // Fast path for ar_table hashes (<= 8 entries, stored inline inside RHash) when `key` cannot
+    // invoke a Ruby #hash method (any_hash() in hash.c handles Symbol, Fixnum, nil/true/false,
+    // and exact String purely in C). Since rb_any_cmp(a, b) returns 0 whenever a == b, an exact
+    // VALUE match against any pair's key is guaranteed to hit without calling rb_hash_aref.
+    let key_has_c_hash = key_type.is_subtype(types::Symbol)
+        || key_type.is_subtype(types::Fixnum)
+        || key_type.is_subtype(types::NilClass)
+        || key_type.is_subtype(types::TrueClass)
+        || key_type.is_subtype(types::FalseClass)
+        || key_type.is_subtype(types::StringExact);
+
+    if !key_has_c_hash {
+        gen_prepare_non_leaf_call(jit, asm, function, state);
+        return asm_ccall!(asm, rb_hash_aref, hash, key);
+    }
+
+    let hir_block_id = asm.current_block().hir_block_id;
+    let rpo_idx = asm.current_block().rpo_index;
+    let empty_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let loop_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let hit_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let slow_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let done_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let edge = |target| Target::Block(Box::new(lir::BranchEdge { target, args: vec![] }));
+    let done_edge = |val| Target::Block(Box::new(lir::BranchEdge { target: done_block, args: vec![val] }));
+
+    asm_comment!(asm, "Hash#[] ar_table fast path");
+    let hash_val = asm.load_mem(hash);
+    let key_val = asm.load_mem(key);
+    let flags = asm.load(Opnd::mem(VALUE_BITS, hash_val, RUBY_OFFSET_RBASIC_FLAGS));
+    asm.test(flags, Opnd::UImm(u64::from(RHASH_ST_TABLE_FLAG)));
+    asm.jnz(jit, edge(slow_block));
+
+    // Extract ar_table bound (0..=8): bound = (flags & BOUND_MASK) >> BOUND_SHIFT.
+    // Multiply by 16 (sizeof(ar_table_pair)) via lshift 4; bound == 0 goes to empty_block.
+    let bound = asm.and(flags, Opnd::UImm(u64::from(RHASH_AR_TABLE_BOUND_MASK)));
+    let bound = asm.rshift(bound, Opnd::UImm(u64::from(RHASH_AR_TABLE_BOUND_SHIFT)));
+    asm.cmp(bound, Opnd::UImm(0));
+    asm.je(jit, edge(empty_block));
+
+    let ptr_init = asm.lea(Opnd::mem(VALUE_BITS, hash_val, RUBY_OFFSET_RHASH_AR_PAIRS));
+    let byte_len = asm.lshift(bound, Opnd::UImm(4)); // sizeof(ar_table_pair) == 16
+    let end_ptr = asm.add(ptr_init, byte_len);
+    asm.jmp(Target::Block(Box::new(lir::BranchEdge { target: loop_block, args: vec![ptr_init] })));
+
+    // Empty ar_table: return ifnone directly unless RHASH_PROC_DEFAULT is set.
+    asm.set_current_block(empty_block);
+    let label = jit.get_label(asm, empty_block, hir_block_id);
+    asm.write_label(label);
+    asm.test(flags, Opnd::UImm(u64::from(RHASH_PROC_DEFAULT)));
+    asm.jnz(jit, edge(slow_block));
+    let ifnone = asm.load(Opnd::mem(VALUE_BITS, hash_val, RUBY_OFFSET_RHASH_IFNONE));
+    asm.jmp(done_edge(ifnone));
+
+    // Scan inline pairs: [ptr] == key -> hit!
+    asm.set_current_block(loop_block);
+    let label = jit.get_label(asm, loop_block, hir_block_id);
+    asm.write_label(label);
+    let ptr = asm.new_block_param(VALUE_BITS);
+    asm.current_block().add_parameter(ptr);
+    let pair_key = asm.load(Opnd::mem(VALUE_BITS, ptr, 0));
+    asm.cmp(pair_key, key_val);
+    asm.je(jit, Target::Block(Box::new(lir::BranchEdge { target: hit_block, args: vec![ptr] })));
+    let next_ptr = asm.add(ptr, Opnd::UImm(16));
+    asm.cmp(next_ptr, end_ptr);
+    asm.jne(jit, Target::Block(Box::new(lir::BranchEdge { target: loop_block, args: vec![next_ptr] })));
+    asm.jmp(edge(slow_block));
+
+    // Found matching key: load pair->val at [hit_ptr + 8].
+    asm.set_current_block(hit_block);
+    let label = jit.get_label(asm, hit_block, hir_block_id);
+    asm.write_label(label);
+    let hit_ptr = asm.new_block_param(VALUE_BITS);
+    asm.current_block().add_parameter(hit_ptr);
+    let val = asm.load(Opnd::mem(VALUE_BITS, hit_ptr, SIZEOF_VALUE_I32));
+    asm.jmp(done_edge(val));
+
+    // Slow path: st_table, default_proc on empty hash, or ar_table miss.
+    asm.set_current_block(slow_block);
+    let label = jit.get_label(asm, slow_block, hir_block_id);
+    asm.write_label(label);
     gen_prepare_non_leaf_call(jit, asm, function, state);
-    asm_ccall!(asm, rb_hash_aref, hash, key)
+    let slow_val = asm_ccall!(asm, rb_hash_aref, hash_val, key_val);
+    asm.jmp(done_edge(slow_val));
+
+    asm.set_current_block(done_block);
+    let label = jit.get_label(asm, done_block, hir_block_id);
+    asm.write_label(label);
+    let result = asm.new_block_param(VALUE_BITS);
+    asm.current_block().add_parameter(result);
+    result
 }
 
 fn gen_hash_aset(jit: &mut JITState, asm: &mut Assembler, function: &Function, hash: Opnd, key: Opnd, val: Opnd, state: &FrameState) {
