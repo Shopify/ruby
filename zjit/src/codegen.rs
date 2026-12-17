@@ -245,10 +245,21 @@ pub extern "C" fn rb_zjit_iseq_gen_entry_point(iseq: IseqPtr, ec: EcPtr) -> *con
     }
 
     // Take a lock to avoid writing to ISEQ in parallel with Ractors.
-    // with_vm_lock() does nothing if the program doesn't use Ractors.
-    with_vm_lock(src_loc!(), || {
+    // Don't disable the GC until we know we are going to compile, because
+    // rb_gc_disable() finishes lazy sweeping on every call.
+    with_vm_lock_no_gc_disable(src_loc!(), || {
         if !can_start_compile() {
             return std::ptr::null();
+        }
+
+        let cb = ZJITState::get_code_block();
+        let payload = get_or_create_iseq_payload(iseq);
+        let last_status = payload.versions.last().map(|version| &unsafe { version.as_ref() }.status);
+        match last_status {
+            Some(IseqStatus::Compiled(code_ptrs)) => return code_ptrs.start_ptr.raw_ptr(cb),
+            Some(IseqStatus::CantCompile(_)) if !get_option!(stats) => return std::ptr::null(),
+            _ if payload.versions.len() >= max_iseq_versions() && !get_option!(stats) => return std::ptr::null(),
+            _ => {}
         }
 
         // The current frame is this ISEQ's method frame, so its method entry tells
@@ -256,8 +267,12 @@ pub extern "C" fn rb_zjit_iseq_gen_entry_point(iseq: IseqPtr, ec: EcPtr) -> *con
         update_self_is_heap_object(iseq, unsafe { get_ec_cfp(ec) });
         update_cref(iseq, unsafe { rb_zjit_frame_cref(get_ec_cfp(ec)) });
 
-        let cb = ZJITState::get_code_block();
+        // Compiling needs the GC disabled. See with_vm_lock().
+        let gc_disabled = unsafe { rb_gc_disable() }.test();
         let mut code_ptr = with_compile_time_stat(compile_time_ns, || gen_iseq_entry_point(cb, iseq));
+        if !gc_disabled {
+            unsafe { rb_gc_enable(); }
+        }
 
         if let Err(err) = &code_ptr {
             // Assert that the ISEQ compiles if RubyVM::ZJIT.assert_compiles is enabled.
@@ -4707,7 +4722,7 @@ c_callable! {
             }
         }
 
-        with_vm_lock(src_loc!(), || {
+        with_vm_lock_no_gc_disable(src_loc!(), || {
             let compiled_iseq: IseqPtr = compiled_iseq_raw.as_iseq();
             let payload = get_or_create_iseq_payload(compiled_iseq);
             if let Some(version) = payload.versions.last_mut() {
@@ -4832,9 +4847,7 @@ c_callable! {
             }
 
             // If we already know we can't compile the ISEQ, or there is insufficient native
-            // stack space, fail early without cb.mark_all_executable().
-            // TODO: Alan thinks the payload status part of this check can happen without the VM lock, since the whole
-            // code path can be made read-only. But you still need the check as is while holding the VM lock in any case.
+            // stack space, fail early without cb.mark_all_executable() or disabling GC.
             let cb = ZJITState::get_code_block();
             let native_stack_full = unsafe { rb_ec_stack_check(ec as _) } != 0;
             // A call from JIT code compiles the callee here, not in rb_zjit_iseq_gen_entry_point(), so
@@ -4847,6 +4860,30 @@ c_callable! {
             payload.self_is_heap_object = !cme.is_null()
                 && iseq_self_is_heap_object(iseq, unsafe { (*cme).owner });
             let last_status = payload.versions.last().map(|version| &unsafe { version.as_ref() }.status);
+
+            // If the callee is already compiled, patch this stub to jump to it directly without
+            // disabling GC (which would finish lazy sweeping) and even if the code region is full
+            // (regenerating an existing stub overwrites it in place).
+            if !native_stack_full {
+                if let Some(IseqStatus::Compiled(code_ptrs)) = last_status {
+                    let start_ptr = code_ptrs.start_ptr;
+                    let jit_entry_ptr = code_ptrs.jit_entry_ptrs[iseq_call.jit_entry_idx.to_usize()];
+                    unsafe { rb_zjit_iseq_set_jit_entry(iseq, start_ptr.raw_ptr(cb) as *mut c_void); }
+                    let code_addr = jit_entry_ptr.raw_ptr(cb);
+                    trace_compile_phase("compile_stub", || {
+                        iseq_call.regenerate(cb, |asm| {
+                            asm_comment!(asm, "call compiled function: {}", iseq_get_location(iseq, 0));
+                            asm.ccall_into(C_RET_OPND, code_addr, vec![]);
+                        });
+                    });
+                    if let Some(version) = payload.versions.last_mut() {
+                        unsafe { version.as_mut() }.incoming.push(iseq_call);
+                    }
+                    cb.mark_all_executable();
+                    return jit_entry_ptr.raw_ptr(cb);
+                }
+            }
+
             let compile_error = match last_status {
                 // Checked first: running the callee in the interpreter needs the native stack too
                 _ if native_stack_full => {
@@ -4855,6 +4892,7 @@ c_callable! {
                 },
                 Some(IseqStatus::CantCompile(err)) => Some(err),
                 _ if !can_start_compile() => Some(&CompileError::OutOfMemory),
+                _ if payload.versions.len() >= max_iseq_versions() => Some(&CompileError::IseqVersionLimitReached),
                 _ => None,
             };
             if let Some(compile_error) = compile_error {
@@ -4875,8 +4913,13 @@ c_callable! {
                 return ZJITState::get_exec_callee_trampoline().raw_ptr(cb);
             }
 
-            // Otherwise, attempt to compile the ISEQ. We have to mark_all_executable() beyond this point.
+            // Otherwise, attempt to compile the ISEQ. A compile needs the GC disabled (see with_vm_lock()),
+            // so only disable GC right here once we know we are actually compiling.
+            let gc_disabled = unsafe { rb_gc_disable() }.test();
             let code_ptr = with_compile_time_stat(compile_time_ns, || function_stub_hit_body(cb, &iseq_call));
+            if !gc_disabled {
+                unsafe { rb_gc_enable(); }
+            }
             if code_ptr.is_ok() {
                 if let Some(version) = payload.versions.last_mut() {
                     unsafe { version.as_mut() }.incoming.push(iseq_call);
@@ -4893,32 +4936,9 @@ c_callable! {
             code_ptr.raw_ptr(cb)
         };
 
-        // Skip disabling GC until we figure out whether stub_hit() would compile the ISEQ.
-        // Disabling GC would finish any lazy sweep here.
-        with_vm_lock_no_gc_disable(src_loc!(), || {
-            let payload = get_iseq_payload_ptr(unsafe { &*(iseq_call_ptr as *const IseqCall) }.iseq.get());
-            let cant_compile = !payload.is_null() && matches!(
-                unsafe { &*payload }.versions.last().map(|version| &unsafe { version.as_ref() }.status),
-                Some(IseqStatus::CantCompile(_)));
-
-            // If we know we can't compile the ISEQ, call stub_hit() without disabling GC.
-            if cant_compile || ZJITState::get_code_block().has_dropped_bytes() {
-                #[cfg(debug_assertions)]
-                let gc_count = unsafe { rb_gc_count() };
-                let code_ptr = stub_hit();
-                #[cfg(debug_assertions)]
-                assert_eq!(gc_count, unsafe { rb_gc_count() }, "GC must not run in function_stub_hit with the GC enabled");
-                return code_ptr;
-            }
-
-            // A compile needs the GC disabled. See: with_vm_lock()
-            let gc_disabled = unsafe { rb_gc_disable() }.test();
-            let code_ptr = stub_hit();
-            if !gc_disabled {
-                unsafe { rb_gc_enable(); }
-            }
-            code_ptr
-        })
+        // Keep GC enabled across the fast paths above (already compiled, unprofiled, can't compile,
+        // region full) so stub hits don't finish lazy sweeping via rb_gc_disable().
+        with_vm_lock_no_gc_disable(src_loc!(), stub_hit)
     }
 }
 
