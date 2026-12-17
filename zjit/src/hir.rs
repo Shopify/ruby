@@ -6936,6 +6936,7 @@ impl Function {
                     }
                     &Insn::InvokeSuper { recv, cd, blockiseq, state, .. } => {
                         // Helper to emit common guards for super call optimization.
+                        // Returns `lep` so callers forwarding the method frame's block can load specval from it.
                         fn emit_super_call_guards(
                             fun: &mut Function,
                             block: BlockId,
@@ -6944,7 +6945,8 @@ impl Function {
                             mid: ID,
                             state: InsnId,
                             local_iseq: IseqPtr,
-                        ) {
+                            guard_no_block: bool,
+                        ) -> InsnId {
                             fun.push_insn(block, Insn::PatchPoint {
                                 invariant: Invariant::MethodRedefined {
                                     klass: unsafe { (*super_cme).defined_class },
@@ -6965,21 +6967,17 @@ impl Function {
                             // Guard that it matches the expected CME
                             fun.push_insn(block, Insn::GuardBitEquals { val: method_entry, expected: Const::Value(current_cme.into()), reason: Box::new(SideExitReason::GuardSuperMethodEntry), state, recompile: None });
 
-                            let block_handler = fun.load_field(block, lep, FieldName::VM_ENV_DATA_INDEX_SPECVAL, SIZEOF_VALUE_I32 * VM_ENV_DATA_INDEX_SPECVAL, types::RubyValue);
-                            fun.push_insn(block, Insn::GuardBitEquals {
-                                val: block_handler,
-                                expected: Const::Value(VALUE(VM_BLOCK_HANDLER_NONE as usize)),
-                                reason: Box::new(SideExitReason::UnhandledBlockArg),
-                                state,
-                                recompile: Some(Recompile),
-                            });
-                        }
-
-                        // Don't handle calls with literal blocks (e.g., super { ... })
-                        if !blockiseq.is_null() {
-                            self.push_insn_id(block, insn_id);
-                            self.set_dynamic_send_reason(insn_id, SuperCallWithBlock);
-                            continue;
+                            if guard_no_block {
+                                let block_handler = fun.load_field(block, lep, FieldName::VM_ENV_DATA_INDEX_SPECVAL, SIZEOF_VALUE_I32 * VM_ENV_DATA_INDEX_SPECVAL, types::RubyValue);
+                                fun.push_insn(block, Insn::GuardBitEquals {
+                                    val: block_handler,
+                                    expected: Const::Value(VALUE(VM_BLOCK_HANDLER_NONE as usize)),
+                                    reason: Box::new(SideExitReason::UnhandledBlockArg),
+                                    state,
+                                    recompile: Some(Recompile),
+                                });
+                            }
+                            lep
                         }
 
                         let (frame_state_iseq, frame_state_insn_idx) = {
@@ -6998,8 +6996,9 @@ impl Function {
                         let flags = unsafe { rb_vm_ci_flag(ci) };
                         assert!(flags & VM_CALL_FCALL != 0);
 
-                        // Reject calls with complex argument handling.
-                        if unspecializable_c_call_type(flags) {
+                        // Reject unsupported call flags early; VM_CALL_KWARG and VM_CALL_KW_SPLAT are
+                        // handled below for ISEQ targets.
+                        if unspecializable_call_type(flags & !(VM_CALL_KW_SPLAT | VM_CALL_KW_SPLAT_MUT)) {
                             self.push_insn_id(block, insn_id);
                             self.set_dynamic_send_reason(insn_id, SuperComplexArgsPass);
                             continue;
@@ -7020,11 +7019,7 @@ impl Function {
                             continue;
                         };
 
-                        if local_payload.profile.super_saw_block(frame_state_insn_idx) {
-                            self.push_insn_id(block, insn_id);
-                            self.set_dynamic_send_reason(insn_id, SuperCallWithBlock);
-                            continue;
-                        }
+                        let super_saw_block = local_payload.profile.super_saw_block(frame_state_insn_idx);
 
                         // Get defined_class and method ID from the profiled CME.
                         let current_defined_class = unsafe { (*current_cme).defined_class };
@@ -7062,7 +7057,7 @@ impl Function {
                             def_type = unsafe { get_cme_def_type(super_cme) };
                         }
 
-                        let args = match resolved.insn(self) {
+                        let mut args = match resolved.insn(self) {
                             Insn::InvokeSuper { args, .. } => args.to_vec(),
                             _ => unreachable!("expected InvokeSuper insn"),
                         };
@@ -7071,17 +7066,68 @@ impl Function {
                             // Check if the super method's parameters support direct send.
                             // If not, we can't do direct dispatch.
                             let super_iseq = unsafe { get_def_iseq_ptr((*super_cme).def) };
-                            // TODO: pass Option<blockiseq> to build_send_direct_args when we start specializing `super { ... }`.
-                            let caller_args = CallerArguments::new(&args, ci);
-                            let Ok(call) = self.build_send_direct_args(&caller_args, None, super_iseq, false)
+                            let mut send_frame_state = state;
+                            let mut kwrest_hash = None;
+                            let mut kwrest_guard: Option<(InsnId, Type)> = None;
+                            if flags & VM_CALL_KW_SPLAT != 0 {
+                                let mut handled_kw_splat = false;
+                                if flags & VM_CALL_KWARG == 0 {
+                                    let params = unsafe { super_iseq.params() };
+                                    if params.flags.has_kwrest() && !params.flags.has_kw() && !params.flags.ruby2_keywords() && !params.flags.forwardable() {
+                                        if let Some(&kw_splat) = args.last() {
+                                            let kw_summary = self.profile_summary(&self.profiles, kw_splat, state);
+                                            if kw_summary.is_monomorphic() && kw_summary.bucket(0).class() == unsafe { rb_cHash } {
+                                                let original_argc = args.len();
+                                                args.pop();
+                                                kwrest_guard = Some((kw_splat, Type::from_profiled_type(kw_summary.bucket(0))));
+                                                kwrest_hash = Some(KwrestHash {
+                                                    hash: kw_splat,
+                                                    dup: flags & VM_CALL_KW_SPLAT_MUT == 0 && !params.flags.anon_kwrest(),
+                                                });
+                                                let new_state = self.frame_state(send_frame_state).with_replaced_args(&args, original_argc);
+                                                send_frame_state = self.push_insn(block, Insn::Snapshot { state: Box::new(new_state) });
+                                                handled_kw_splat = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                if !handled_kw_splat {
+                                    self.push_insn_id(block, insn_id);
+                                    self.set_dynamic_send_reason(insn_id, SuperComplexArgsPass);
+                                    continue;
+                                }
+                            }
+
+                            let mut caller_args = CallerArguments::new(&args, ci);
+                            if kwrest_hash.is_some() {
+                                caller_args.flags &= !(VM_CALL_KW_SPLAT | VM_CALL_KW_SPLAT_MUT);
+                                caller_args.kwrest_hash = kwrest_hash;
+                            }
+                            let literal_block = if !blockiseq.is_null() { Some(blockiseq) } else { None };
+                            let forward_frame_block = literal_block.is_none() && super_saw_block;
+                            let has_block = literal_block.is_some() || forward_frame_block;
+                            let Ok(call) = self.build_send_direct_args(&caller_args, None, super_iseq, has_block)
                                 .inspect_err(|failure| failure.record(self, block, insn_id, SendDirectFallbackContext::Super)) else {
                                 self.push_insn_id(block, insn_id); continue;
                             };
 
-                            emit_super_call_guards(self, block, lookup_cme, current_cme, mid, state, frame_state_iseq);
+                            let guard_no_block = !has_block;
+                            let lep = emit_super_call_guards(self, block, lookup_cme, current_cme, mid, state, frame_state_iseq, guard_no_block);
+                            if let Some((kw_splat, kw_type)) = kwrest_guard {
+                                self.guard_type_recompile(block, kw_splat, kw_type, state, Recompile);
+                            }
+
+                            let send_block = if let Some(blockiseq) = literal_block {
+                                Some(BlockHandler::BlockIseq(blockiseq))
+                            } else if forward_frame_block {
+                                let frame_block = self.load_ep_env_field(block, lep, FieldName::VM_ENV_DATA_INDEX_SPECVAL, VM_ENV_DATA_INDEX_SPECVAL, types::CInt64);
+                                Some(BlockHandler::FrameBlock(frame_block))
+                            } else {
+                                None
+                            };
 
                             let SendDirectArgs { state: send_state, args: send_args, jit_entry_idx } =
-                                self.emit_send_direct_args(block, call, &args, state, state);
+                                self.emit_send_direct_args(block, call, &args, send_frame_state, state);
                             // Use SendDirect with the super method's CME and ISEQ.
                             let replacement = self.try_inline_send_direct(block, Insn::SendDirect(Box::new(SendDirectData {
                                 recv,
@@ -7092,11 +7138,21 @@ impl Function {
                                 jit_entry_idx,
                                 state: send_state,
                                 exit_state: state,
-                                block: None,
+                                block: send_block,
                             })));
                             self.make_equal_to(insn_id, replacement);
 
                         } else if def_type == VM_METHOD_TYPE_CFUNC {
+                            if !blockiseq.is_null() || super_saw_block {
+                                self.push_insn_id(block, insn_id);
+                                self.set_dynamic_send_reason(insn_id, SuperCallWithBlock);
+                                continue;
+                            }
+                            if unspecializable_c_call_type(flags) {
+                                self.push_insn_id(block, insn_id);
+                                self.set_dynamic_send_reason(insn_id, SuperComplexArgsPass);
+                                continue;
+                            }
                             let cfunc = unsafe { get_cme_def_body_cfunc(super_cme) };
                             let cfunc_argc = unsafe { get_mct_argc(cfunc) };
                             let cfunc_ptr = unsafe { get_mct_func(cfunc) }.cast();
@@ -7116,7 +7172,7 @@ impl Function {
                                         self.set_dynamic_send_reason(insn_id, ArgcParamMismatch);
                                         continue;
                                     }
-                                    emit_super_call_guards(self, block, lookup_cme, current_cme, mid, state, frame_state_iseq);
+                                    emit_super_call_guards(self, block, lookup_cme, current_cme, mid, state, frame_state_iseq, true);
 
                                     // Try inlining the cfunc into HIR
                                     let tmp_block = self.new_block(u32::MAX);
@@ -7166,7 +7222,7 @@ impl Function {
 
                                 // Variadic C function: func(int argc, VALUE *argv, VALUE recv)
                                 -1 => {
-                                    emit_super_call_guards(self, block, lookup_cme, current_cme, mid, state, frame_state_iseq);
+                                    emit_super_call_guards(self, block, lookup_cme, current_cme, mid, state, frame_state_iseq, true);
 
                                     // Try inlining the cfunc into HIR
                                     let tmp_block = self.new_block(u32::MAX);
