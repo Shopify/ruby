@@ -1080,7 +1080,9 @@ fn gen_insn(cb: &mut CodeBlock, jit: &mut JITState, asm: &mut Assembler, functio
         }
         Insn::CCallVariadic(insn) => {
             let CCallVariadicData { cfunc, recv, name, args, cme, state, block, .. } = &**insn;
-            gen_ccall_variadic(jit, asm, function, *cfunc, *name, opnd!(recv), opnds!(args), *cme, *block, &function.frame_state(*state))
+            let recv_type = function.type_of(*recv);
+            let first_arg_type = args.first().map(|a| function.type_of(*a));
+            gen_ccall_variadic(jit, asm, function, *cfunc, *name, opnd!(recv), recv_type, opnds!(args), first_arg_type, *cme, *block, &function.frame_state(*state))
         }
         Insn::GetIvar { self_val, id, ic, state } => gen_getivar(jit, asm, function, *self_val, opnd!(self_val), *id, *ic, &function.frame_state(*state)),
         Insn::SetGlobal { id, val, state } => no_output!(gen_setglobal(jit, asm, function, *id, opnd!(val), &function.frame_state(*state))),
@@ -1394,6 +1396,62 @@ fn gen_ccall_with_frame(
     block: Option<BlockHandler>,
     state: &FrameState,
 ) -> lir::Opnd {
+    let owner = unsafe { (*cme).owner };
+    let is_fast_freeze = args.is_empty()
+        && block.is_none()
+        && unsafe { get_def_original_id((*cme).def) } == ID!(freeze)
+        && (owner == unsafe { rb_mKernel }
+            || owner == unsafe { rb_cString }
+            || owner == unsafe { rb_cArray }
+            || owner == unsafe { rb_cHash });
+
+    if is_fast_freeze {
+        let hir_block_id = asm.current_block().hir_block_id;
+        let rpo_idx = asm.current_block().rpo_index;
+        let slow_block = asm.new_block(hir_block_id, false, rpo_idx);
+        let done_block = asm.new_block(hir_block_id, false, rpo_idx);
+        let done_edge = |val| Target::Block(Box::new(lir::BranchEdge { target: done_block, args: vec![val] }));
+
+        asm_comment!(asm, "freeze already-frozen fast path");
+        let recv_val = asm.load_mem(recv);
+        asm.test(recv_val, Opnd::UImm(RUBY_IMMEDIATE_MASK as u64));
+        asm.jnz(jit, done_edge(recv_val));
+        asm.cmp(recv_val, Qfalse.into());
+        asm.je(jit, done_edge(recv_val));
+        let flags = asm.load(Opnd::mem(VALUE_BITS, recv_val, RUBY_OFFSET_RBASIC_FLAGS));
+        asm.test(flags, Opnd::UImm(u64::try_from(RUBY_FL_FREEZE).unwrap()));
+        asm.jnz(jit, done_edge(recv_val));
+        asm.jmp(Target::Block(Box::new(lir::BranchEdge { target: slow_block, args: vec![] })));
+
+        asm.set_current_block(slow_block);
+        let label = jit.get_label(asm, slow_block, hir_block_id);
+        asm.write_label(label);
+        let slow_result = gen_ccall_with_frame_body(jit, asm, function, cfunc, name, recv_val, args, cme, block, state);
+        asm.jmp(done_edge(slow_result));
+
+        asm.set_current_block(done_block);
+        let label = jit.get_label(asm, done_block, hir_block_id);
+        asm.write_label(label);
+        let result = asm.new_block_param(VALUE_BITS);
+        asm.current_block().add_parameter(result);
+        return result;
+    }
+
+    gen_ccall_with_frame_body(jit, asm, function, cfunc, name, recv, args, cme, block, state)
+}
+
+fn gen_ccall_with_frame_body(
+    jit: &mut JITState,
+    asm: &mut Assembler,
+    function: &Function,
+    cfunc: *const u8,
+    name: ID,
+    recv: Opnd,
+    args: Vec<Opnd>,
+    cme: *const rb_callable_method_entry_t,
+    block: Option<BlockHandler>,
+    state: &FrameState,
+) -> lir::Opnd {
     gen_incr_counter(asm, Counter::non_variadic_cfunc_optimized_send_count);
     gen_stack_overflow_check(jit, asm, function, state, state);
 
@@ -1486,6 +1544,92 @@ fn gen_block_handler_opnd(asm: &mut Assembler, bh: lir::BlockHandler) -> Opnd {
 /// Generate code for a variadic C function call
 /// func(int argc, VALUE *argv, VALUE recv)
 fn gen_ccall_variadic(
+    jit: &mut JITState,
+    asm: &mut Assembler,
+    function: &Function,
+    cfunc: *const u8,
+    name: ID,
+    recv: Opnd,
+    recv_type: Type,
+    args: Vec<Opnd>,
+    first_arg_type: Option<Type>,
+    cme: *const rb_callable_method_entry_t,
+    block: Option<BlockHandler>,
+    state: &FrameState,
+) -> lir::Opnd {
+    // Fast path for `Hash#fetch(key) { ... }` (1-arg fetch with a block):
+    // on an ar_table hit, return pair->val directly without pushing a C frame or calling rb_hash_fetch_m.
+    let is_hash_fetch_1arg = args.len() == 1
+        && unsafe { (*cme).owner == rb_cHash && get_def_original_id((*cme).def) == ID!(fetch) }
+        && recv_type.is_subtype(types::Hash)
+        && first_arg_type.map_or(false, hash_key_has_c_hash);
+
+    if is_hash_fetch_1arg {
+        let hir_block_id = asm.current_block().hir_block_id;
+        let rpo_idx = asm.current_block().rpo_index;
+        let loop_block = asm.new_block(hir_block_id, false, rpo_idx);
+        let hit_block = asm.new_block(hir_block_id, false, rpo_idx);
+        let slow_block = asm.new_block(hir_block_id, false, rpo_idx);
+        let done_block = asm.new_block(hir_block_id, false, rpo_idx);
+        let edge = |target| Target::Block(Box::new(lir::BranchEdge { target, args: vec![] }));
+        let done_edge = |val| Target::Block(Box::new(lir::BranchEdge { target: done_block, args: vec![val] }));
+
+        asm_comment!(asm, "Hash#fetch(key) with block ar_table hit fast path");
+        let hash_val = asm.load_mem(recv);
+        let key_val = asm.load_mem(args[0]);
+        let flags = asm.load(Opnd::mem(VALUE_BITS, hash_val, RUBY_OFFSET_RBASIC_FLAGS));
+        asm.test(flags, Opnd::UImm(u64::from(RHASH_ST_TABLE_FLAG)));
+        asm.jnz(jit, edge(slow_block));
+
+        let bound = asm.and(flags, Opnd::UImm(u64::from(RHASH_AR_TABLE_BOUND_MASK)));
+        let bound = asm.rshift(bound, Opnd::UImm(u64::from(RHASH_AR_TABLE_BOUND_SHIFT)));
+        asm.cmp(bound, Opnd::UImm(0));
+        asm.je(jit, edge(slow_block));
+
+        let ptr_init = asm.lea(Opnd::mem(VALUE_BITS, hash_val, RUBY_OFFSET_RHASH_AR_PAIRS));
+        let byte_len = asm.lshift(bound, Opnd::UImm(4));
+        let end_ptr = asm.add(ptr_init, byte_len);
+        asm.jmp(Target::Block(Box::new(lir::BranchEdge { target: loop_block, args: vec![ptr_init] })));
+
+        asm.set_current_block(loop_block);
+        let label = jit.get_label(asm, loop_block, hir_block_id);
+        asm.write_label(label);
+        let ptr = asm.new_block_param(VALUE_BITS);
+        asm.current_block().add_parameter(ptr);
+        let pair_key = asm.load(Opnd::mem(VALUE_BITS, ptr, 0));
+        asm.cmp(pair_key, key_val);
+        asm.je(jit, Target::Block(Box::new(lir::BranchEdge { target: hit_block, args: vec![ptr] })));
+        let next_ptr = asm.add(ptr, Opnd::UImm(16));
+        asm.cmp(next_ptr, end_ptr);
+        asm.jne(jit, Target::Block(Box::new(lir::BranchEdge { target: loop_block, args: vec![next_ptr] })));
+        asm.jmp(edge(slow_block));
+
+        asm.set_current_block(hit_block);
+        let label = jit.get_label(asm, hit_block, hir_block_id);
+        asm.write_label(label);
+        let hit_ptr = asm.new_block_param(VALUE_BITS);
+        asm.current_block().add_parameter(hit_ptr);
+        let val = asm.load(Opnd::mem(VALUE_BITS, hit_ptr, SIZEOF_VALUE_I32));
+        asm.jmp(done_edge(val));
+
+        asm.set_current_block(slow_block);
+        let label = jit.get_label(asm, slow_block, hir_block_id);
+        asm.write_label(label);
+        let slow_result = gen_ccall_variadic_body(jit, asm, function, cfunc, name, hash_val, vec![key_val], cme, block, state);
+        asm.jmp(done_edge(slow_result));
+
+        asm.set_current_block(done_block);
+        let label = jit.get_label(asm, done_block, hir_block_id);
+        asm.write_label(label);
+        let result = asm.new_block_param(VALUE_BITS);
+        asm.current_block().add_parameter(result);
+        return result;
+    }
+
+    gen_ccall_variadic_body(jit, asm, function, cfunc, name, recv, args, cme, block, state)
+}
+
+fn gen_ccall_variadic_body(
     jit: &mut JITState,
     asm: &mut Assembler,
     function: &Function,
