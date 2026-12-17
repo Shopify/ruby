@@ -6508,15 +6508,35 @@ impl Function {
                         if let Err(counter) = Self::can_optimize_getivar(profiled_type) {
                             break 'getivar Err(counter);
                         }
-                        if self.policy.no_side_exits {
-                            // On the final version, skip GetIvar shape specialization.
-                            // iseq_to_hir already generates polymorphic branches with a
-                            // GetIvar C call fallback for getinstancevariable, so we don't
-                            // need to wrap it again here.
-                            break 'getivar Err(Counter::getivar_fallback_no_side_exits);
-                        }
                         if !self.assume_ivar_read_ractor_independent(block, profiled_type.shape(), state) {
                             break 'getivar Err(Counter::getivar_fallback_multi_ractor);
+                        }
+                        if self.policy.no_side_exits {
+                            // On the final version, branch on the profiled shape with a GetIvar C-call
+                            // fallback instead of unconditionally calling C rb_zjit_getinstancevariable
+                            // (11M+ calls/500 req on SFR).
+                            let insn_idx = u32::try_from(self.frame_state_insn_idx(state)).unwrap();
+                            let heap_recv = self.guard_heap(block, recv, state);
+                            let actual_shape = self.load_shape(block, heap_recv);
+                            let expected_shape = self.push_insn(block, Insn::Const { val: Const::CShape(profiled_type.shape()) });
+                            let matches = self.push_insn(block, Insn::IsBitEqual { left: actual_shape, right: expected_shape });
+                            let hit_block = self.new_block(insn_idx);
+                            let miss_block = self.new_block(insn_idx);
+                            let join_block = self.new_block(insn_idx);
+                            self.push_insn(block, Insn::CondBranch {
+                                val: matches,
+                                if_true: BranchEdge { target: hit_block, args: vec![] },
+                                if_false: BranchEdge { target: miss_block, args: vec![] },
+                            });
+                            let hit_val = self.load_ivar(hit_block, heap_recv, profiled_type, id);
+                            self.push_insn(hit_block, Insn::Jump(BranchEdge { target: join_block, args: vec![hit_val] }));
+                            self.count(miss_block, Counter::getivar_fallback_no_side_exits);
+                            let miss_val = self.push_insn(miss_block, Insn::GetIvar { self_val: heap_recv, id, ic: std::ptr::null(), state });
+                            self.push_insn(miss_block, Insn::Jump(BranchEdge { target: join_block, args: vec![miss_val] }));
+                            let join_param = self.push_insn(join_block, Insn::Param);
+                            self.insn_types[join_param] = types::BasicObject;
+                            *current_block = join_block;
+                            break 'getivar Ok(join_param);
                         }
                         let recv = self.guard_heap(block, recv, state);
                         let shape = self.load_shape(block, recv);

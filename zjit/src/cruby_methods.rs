@@ -281,6 +281,7 @@ pub fn init() -> Annotations {
     annotate!(rb_cBasicObject, "!", inline_basic_object_not, types::BoolExact, no_gc, leaf, elidable);
     annotate!(rb_cBasicObject, "initialize", inline_basic_object_initialize);
     annotate!(rb_cStruct, "initialize", inline_struct_initialize);
+    annotate!(rb_cStruct, "[]", inline_struct_aref);
     annotate!(rb_cClass, "allocate", inline_class_allocate);
     annotate!(rb_cClass, "superclass", inline_class_superclass, types::Class.union(types::NilClass));
     annotate!(rb_cInteger, "succ", inline_integer_succ);
@@ -1380,6 +1381,51 @@ fn inline_basic_object_initialize(fun: &mut hir::Function, block: hir::BlockId, 
     if !args.is_empty() { return None; }
     let result = fun.push_insn(block, hir::Insn::Const { val: hir::Const::Value(Qnil) });
     Some(result)
+}
+
+fn inline_struct_aref(fun: &mut hir::Function, block: hir::BlockId, recv: hir::InsnId, args: &[hir::InsnId], _state: hir::InsnId) -> Option<hir::InsnId> {
+    let &[idx_insn] = args else { return None; };
+    let klass = fun.type_of(recv).exact_ruby_class()?;
+    if unsafe { rb_zjit_class_has_struct_allocator(klass) } == false {
+        return None;
+    }
+    let num_members = unsafe { rb_zjit_struct_num_members(klass) };
+    if num_members <= 0 {
+        return None;
+    }
+    let idx_val = fun.type_of(idx_insn).ruby_object()?;
+    let member_idx: i32 = if idx_val.fixnum_p() {
+        let mut n = idx_val.as_fixnum();
+        if n < 0 { n += num_members as i64; }
+        if n < 0 || n >= num_members as i64 { return None; }
+        i32::try_from(n).ok()?
+    } else if idx_val.symbol_p() {
+        let target_id = unsafe { rb_sym2id(idx_val) };
+        let mut found = None;
+        for i in 0..num_members {
+            if unsafe { rb_zjit_struct_member_id(klass, i) } == target_id {
+                found = i32::try_from(i).ok();
+                break;
+            }
+        }
+        found?
+    } else {
+        return None;
+    };
+
+    let native_index = (member_idx as i64) * (SIZEOF_VALUE as i64);
+    if native_index > (i32::MAX as i64) {
+        return None;
+    }
+    let is_embedded = unsafe { rb_zjit_struct_embedded_p(num_members) };
+    let (target, offset) = if is_embedded {
+        (recv, RUBY_OFFSET_RSTRUCT_AS_ARY + (SIZEOF_VALUE_I32 * member_idx))
+    } else {
+        let as_heap = fun.load_field(block, recv, FieldName::as_heap, RUBY_OFFSET_RSTRUCT_AS_HEAP_PTR, types::CPtr);
+        (as_heap, SIZEOF_VALUE_I32 * member_idx)
+    };
+    let member_id = unsafe { rb_zjit_struct_member_id(klass, member_idx as rb_len_t) };
+    Some(fun.load_field(block, target, member_id.into(), offset, types::BasicObject))
 }
 
 /// Inline the positional (non-`keyword_init`) case of `Struct#initialize`
