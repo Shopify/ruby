@@ -356,5 +356,107 @@ class Array
         alias detect find
       end
     end
+
+    if Primitive.rb_builtin_basic_definition_p(:any?)
+      undef :any?
+
+      def any?(pattern = (pattern_omitted = true; nil)) # :nodoc:
+        Primitive.attr! :inline_block, :always_inline, :c_trace, :without_interrupts
+
+        i = 0
+        if pattern_omitted
+          if defined?(yield)
+            until Primitive.rb_builtin_ary_at_end(i)
+              return true if yield(Primitive.rb_builtin_ary_at(i))
+              i = Primitive.rb_builtin_fixnum_inc(i)
+            end
+          else
+            until Primitive.rb_builtin_ary_at_end(i)
+              return true if Primitive.rb_builtin_ary_at(i)
+              i = Primitive.rb_builtin_fixnum_inc(i)
+            end
+          end
+        else
+          if !Primitive.rb_builtin_ary_at_end(0)
+            if defined?(yield)
+              Primitive.cexpr! '(rb_warn("given block not used"), Qnil)'
+            end
+            until Primitive.rb_builtin_ary_at_end(i)
+              return true if pattern === Primitive.rb_builtin_ary_at(i)
+              i = Primitive.rb_builtin_fixnum_inc(i)
+            end
+          end
+        end
+        false
+      end
+    end
+
+    if Primitive.rb_builtin_basic_definition_p(:all?)
+      undef :all?
+
+      def all?(pattern = (pattern_omitted = true; nil)) # :nodoc:
+        Primitive.attr! :inline_block, :always_inline, :c_trace, :without_interrupts
+
+        i = 0
+        if pattern_omitted
+          if defined?(yield)
+            until Primitive.rb_builtin_ary_at_end(i)
+              return false unless yield(Primitive.rb_builtin_ary_at(i))
+              i = Primitive.rb_builtin_fixnum_inc(i)
+            end
+          else
+            until Primitive.rb_builtin_ary_at_end(i)
+              return false unless Primitive.rb_builtin_ary_at(i)
+              i = Primitive.rb_builtin_fixnum_inc(i)
+            end
+          end
+        else
+          if !Primitive.rb_builtin_ary_at_end(0)
+            if defined?(yield)
+              Primitive.cexpr! '(rb_warn("given block not used"), Qnil)'
+            end
+            until Primitive.rb_builtin_ary_at_end(i)
+              return false unless pattern === Primitive.rb_builtin_ary_at(i)
+              i = Primitive.rb_builtin_fixnum_inc(i)
+            end
+          end
+        end
+        true
+      end
+    end
+
+    if Primitive.rb_builtin_basic_definition_p(:none?)
+      undef :none?
+
+      def none?(pattern = (pattern_omitted = true; nil)) # :nodoc:
+        Primitive.attr! :inline_block, :always_inline, :c_trace, :without_interrupts
+
+        i = 0
+        if pattern_omitted
+          if defined?(yield)
+            until Primitive.rb_builtin_ary_at_end(i)
+              return false if yield(Primitive.rb_builtin_ary_at(i))
+              i = Primitive.rb_builtin_fixnum_inc(i)
+            end
+          else
+            until Primitive.rb_builtin_ary_at_end(i)
+              return false if Primitive.rb_builtin_ary_at(i)
+              i = Primitive.rb_builtin_fixnum_inc(i)
+            end
+          end
+        else
+          if !Primitive.rb_builtin_ary_at_end(0)
+            if defined?(yield)
+              Primitive.cexpr! '(rb_warn("given block not used"), Qnil)'
+            end
+            until Primitive.rb_builtin_ary_at_end(i)
+              return false if pattern === Primitive.rb_builtin_ary_at(i)
+              i = Primitive.rb_builtin_fixnum_inc(i)
+            end
+          end
+        end
+        true
+      end
+    end
   end
 end

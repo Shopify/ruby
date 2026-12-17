@@ -338,6 +338,8 @@ pub fn init() -> Annotations {
     let fiber_singleton = unsafe { rb_singleton_class(rb_zjit_cFiber()) };
     annotate!(fiber_singleton, "current", inline_fiber_current, types::BasicObject, no_gc, leaf);
     annotate!(fiber_singleton, "[]", inline_fiber_storage_aref);
+    let process_singleton = unsafe { rb_singleton_class(rb_mProcess) };
+    annotate!(process_singleton, "clock_gettime", inline_process_clock_gettime);
     annotate!(rb_cSet, "include?", inline_set_include, types::BoolExact);
     annotate!(rb_cSet, "member?", inline_set_include, types::BoolExact);
     annotate!(rb_cSet, "===", inline_set_include, types::BoolExact);
@@ -477,6 +479,45 @@ fn inline_fiber_storage_aref(fun: &mut hir::Function, block: hir::BlockId, _recv
     let ec = fun.push_insn(block, hir::Insn::LoadEC);
     let storage = fun.load_field(block, ec, FieldName::ec_storage, unsafe { rb_zjit_runtime_offsets.ec_storage }, types::BasicObject);
     Some(fun.push_insn(block, hir::Insn::FiberStorageAref { storage, key, state }))
+}
+
+fn inline_process_clock_gettime(fun: &mut hir::Function, block: hir::BlockId, _recv: hir::InsnId, args: &[hir::InsnId], state: hir::InsnId) -> Option<hir::InsnId> {
+    let monotonic_id = unsafe { rb_zjit_clock_monotonic_id() };
+    if monotonic_id < 0 {
+        return None;
+    }
+    let (clk_insn, unit_insn) = match *args {
+        [clk] => (clk, None),
+        [clk, unit] => (clk, Some(unit)),
+        _ => return None,
+    };
+    let clk_val = fun.type_of(clk_insn).ruby_object()?;
+    let is_monotonic = if clk_val.fixnum_p() {
+        clk_val.as_fixnum() == monotonic_id as i64
+    } else if clk_val.symbol_p() {
+        unsafe { rb_sym2id(clk_val) == rust_str_to_id("CLOCK_MONOTONIC") }
+    } else {
+        false
+    };
+    if !is_monotonic {
+        return None;
+    }
+    let unit_kind = match unit_insn {
+        None => 0,
+        Some(u) => {
+            let u_val = fun.type_of(u).ruby_object()?;
+            if !u_val.symbol_p() { return None; }
+            let uid = unsafe { rb_sym2id(u_val) };
+            if uid == rust_str_to_id("float_second") { 0 }
+            else if uid == rust_str_to_id("float_millisecond") { 1 }
+            else if uid == rust_str_to_id("float_microsecond") { 2 }
+            else if uid == rust_str_to_id("nanosecond") { 3 }
+            else if uid == rust_str_to_id("microsecond") { 4 }
+            else if uid == rust_str_to_id("millisecond") { 5 }
+            else { return None; }
+        }
+    };
+    Some(fun.push_insn(block, hir::Insn::ClockGettimeMonotonic { unit_kind, state }))
 }
 
 fn inline_set_include(fun: &mut hir::Function, block: hir::BlockId, recv: hir::InsnId, args: &[hir::InsnId], state: hir::InsnId) -> Option<hir::InsnId> {

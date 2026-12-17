@@ -8043,6 +8043,41 @@ ruby_real_ms_time(void)
         rb_syserr_fail_str(clock_error, rb_sprintf("clock_" name "(%+"PRIsVALUE")", (arg))); \
     } while (0)
 
+VALUE
+rb_zjit_clock_gettime_monotonic(int unit_kind)
+{
+#if defined(HAVE_CLOCK_GETTIME) && defined(CLOCK_MONOTONIC)
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        switch (unit_kind) {
+          case 0: /* :float_second */
+            return DBL2NUM((double)ts.tv_sec + (double)ts.tv_nsec * 1e-9);
+          case 1: /* :float_millisecond */
+            return DBL2NUM((double)ts.tv_sec * 1e3 + (double)ts.tv_nsec * 1e-6);
+          case 2: /* :float_microsecond */
+            return DBL2NUM((double)ts.tv_sec * 1e6 + (double)ts.tv_nsec * 1e-3);
+          case 3: /* :nanosecond */
+            return LL2NUM((LONG_LONG)ts.tv_sec * 1000000000LL + (LONG_LONG)ts.tv_nsec);
+          case 4: /* :microsecond */
+            return LL2NUM((LONG_LONG)ts.tv_sec * 1000000LL + (LONG_LONG)(ts.tv_nsec / 1000));
+          case 5: /* :millisecond */
+            return LL2NUM((LONG_LONG)ts.tv_sec * 1000LL + (LONG_LONG)(ts.tv_nsec / 1000000));
+        }
+    }
+#endif
+    rb_sys_fail("clock_gettime");
+}
+
+int
+rb_zjit_clock_monotonic_id(void)
+{
+#if defined(HAVE_CLOCK_GETTIME) && defined(CLOCK_MONOTONIC)
+    return (int)CLOCK_MONOTONIC;
+#else
+    return -1;
+#endif
+}
+
 /*
  *  call-seq:
  *    Process.clock_gettime(clock_id, unit = :float_second) -> number

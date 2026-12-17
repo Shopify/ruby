@@ -2226,6 +2226,7 @@ unsafe extern "C" {
     pub static mut rb_cSet: VALUE;
     pub static mut rb_cString: VALUE;
     pub static mut rb_cStruct: VALUE;
+    pub static mut rb_mProcess: VALUE;
     pub static mut rb_cSymbol: VALUE;
     pub static mut rb_cThread: VALUE;
     pub static mut rb_cTrueClass: VALUE;
@@ -2484,6 +2485,8 @@ unsafe extern "C" {
     pub fn rb_zjit_cFiber() -> VALUE;
     pub fn rb_zjit_fiber_cont_self_offset() -> i32;
     pub fn rb_zjit_set_include_p(set: VALUE, item: VALUE) -> VALUE;
+    pub fn rb_zjit_clock_gettime_monotonic(unit_kind: ::std::os::raw::c_int) -> VALUE;
+    pub fn rb_zjit_clock_monotonic_id() -> ::std::os::raw::c_int;
     pub fn rb_zjit_iclass_for_refinement_p(iclass: VALUE) -> bool;
     pub fn rb_zjit_cached_cme(recv: VALUE, mid_sym: VALUE) -> *const rb_callable_method_entry_t;
     pub fn rb_zjit_call_data_cme(cd: *const rb_call_data) -> *const rb_callable_method_entry_t;

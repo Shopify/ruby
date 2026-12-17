@@ -1117,6 +1117,7 @@ fn gen_insn(cb: &mut CodeBlock, jit: &mut JITState, asm: &mut Assembler, functio
         &Insn::HashHasKey { hash, key, state } => { gen_hash_has_key(jit, asm, function, opnd!(hash), opnd!(key), function.type_of(key), &function.frame_state(state)) },
         &Insn::HashFetch { hash, key, default, state } => { gen_hash_fetch(jit, asm, function, opnd!(hash), opnd!(key), default.map(|d| opnd!(d)), function.type_of(key), &function.frame_state(state)) },
         &Insn::FiberStorageAref { storage, key, state } => { gen_fiber_storage_aref(jit, asm, function, opnd!(storage), opnd!(key), function.type_of(key), &function.frame_state(state)) },
+        &Insn::ClockGettimeMonotonic { unit_kind, state } => { gen_clock_gettime_monotonic(asm, unit_kind, &function.frame_state(state)) },
         &Insn::ArrayPush { array, val, state } => { no_output!(gen_array_push(jit, asm, opnd!(array), opnd!(val), function.type_of(val), &function.frame_state(state))) },
         &Insn::ToNewArray { val, state } => { gen_to_new_array(jit, asm, function, opnd!(val), &function.frame_state(state)) },
         &Insn::ToArray { val, state } => { gen_to_array(jit, asm, function, opnd!(val), &function.frame_state(state)) },
@@ -2055,6 +2056,11 @@ fn gen_fiber_storage_aref(jit: &mut JITState, asm: &mut Assembler, function: &Fu
     let result = asm.new_block_param(VALUE_BITS);
     asm.current_block().add_parameter(result);
     result
+}
+
+fn gen_clock_gettime_monotonic(asm: &mut Assembler, unit_kind: i32, state: &FrameState) -> lir::Opnd {
+    gen_prepare_leaf_call_with_gc(asm, state);
+    asm_ccall!(asm, rb_zjit_clock_gettime_monotonic, Opnd::Imm(unit_kind as i64))
 }
 
 fn hash_key_has_c_hash(key_type: Type) -> bool {

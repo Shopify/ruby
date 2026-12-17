@@ -1251,6 +1251,7 @@ pub enum Insn {
     HashHasKey { hash: InsnId, key: InsnId, state: InsnId },
     HashFetch { hash: InsnId, key: InsnId, default: Option<InsnId>, state: InsnId },
     FiberStorageAref { storage: InsnId, key: InsnId, state: InsnId },
+    ClockGettimeMonotonic { unit_kind: i32, state: InsnId },
     HashDup { val: InsnId, state: InsnId },
     HashCopy { val: InsnId, state: InsnId },
 
@@ -1854,6 +1855,9 @@ macro_rules! for_each_operand_impl {
                 $visit_one!(*key);
                 $visit_one!(*state);
             }
+            Insn::ClockGettimeMonotonic { state, .. } => {
+                $visit_one!(*state);
+            }
             Insn::HashFetch { hash, key, default, state } => {
                 $visit_one!(*hash);
                 $visit_one!(*key);
@@ -2119,6 +2123,7 @@ impl Insn {
             Insn::HashHasKey { .. } => effects::Any,
             Insn::HashFetch { .. } => effects::Any,
             Insn::FiberStorageAref { .. } => effects::Any,
+            Insn::ClockGettimeMonotonic { .. } => allocates,
             Insn::HashDup { .. } | Insn::HashCopy { .. } => allocates,
             Insn::ObjectAlloc { .. } => effects::Any,
             Insn::ObjectAllocClass { .. } => allocates,
@@ -2507,6 +2512,7 @@ impl<'a> std::fmt::Display for InsnPrinter<'a> {
             Insn::HashFetch { hash, key, default: Some(d), .. } => { write!(f, "HashFetch {hash}, {key}, {d}")}
             Insn::HashFetch { hash, key, default: None, .. } => { write!(f, "HashFetch {hash}, {key}")}
             Insn::FiberStorageAref { storage, key, .. } => { write!(f, "FiberStorageAref {storage}, {key}")}
+            Insn::ClockGettimeMonotonic { unit_kind, .. } => { write!(f, "ClockGettimeMonotonic {unit_kind}")}
             Insn::ObjectAlloc { val, .. } => { write!(f, "ObjectAlloc {val}") }
             &Insn::ObjectAllocClass { class, .. } => {
                 let class_name = get_class_name(class);
@@ -4257,6 +4263,7 @@ impl Function {
             Insn::HashHasKey { .. } => types::BoolExact,
             Insn::HashFetch { .. } => types::BasicObject,
             Insn::FiberStorageAref { .. } => types::BasicObject,
+            Insn::ClockGettimeMonotonic { unit_kind, .. } => if *unit_kind <= 2 { types::Float } else { types::Integer },
             Insn::NewHash { .. } => types::HashExact,
             Insn::HashDup { .. } | Insn::HashCopy { .. } => types::HashExact,
             Insn::NewRange { .. } => types::RangeExact,
@@ -10441,6 +10448,7 @@ impl Function {
             | Insn::HashHasKey { hash, .. }
             | Insn::HashFetch { hash, .. } => self.assert_subtype(insn_id, hash, types::HashExact),
             Insn::FiberStorageAref { .. } => Ok(()),
+            Insn::ClockGettimeMonotonic { .. } => Ok(()),
             Insn::HashDup { val, .. } | Insn::HashCopy { val, .. } => self.assert_subtype(insn_id, val, types::HashExact),
             // Other
             Insn::ObjectAllocClass { class, .. } => {
