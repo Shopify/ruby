@@ -1087,7 +1087,7 @@ fn inline_float_to_i(fun: &mut hir::Function, block: hir::BlockId, recv: hir::In
     None
 }
 
-fn inline_float_eq(fun: &mut hir::Function, block: hir::BlockId, _recv: hir::InsnId, args: &[hir::InsnId], state: hir::InsnId) -> Option<hir::InsnId> {
+fn inline_float_eq(fun: &mut hir::Function, block: hir::BlockId, recv: hir::InsnId, args: &[hir::InsnId], state: hir::InsnId) -> Option<hir::InsnId> {
     let &[other] = args else { return None; };
     // Heuristic: Objects get compared to nil a lot, so we can optimize that case:
     // * `Float#==` (`rb_float_equal`) checks if the other object is not `Integer`/`Float`, and, if not,
@@ -1107,7 +1107,7 @@ fn inline_float_eq(fun: &mut hir::Function, block: hir::BlockId, _recv: hir::Ins
         && fun.assume_expected_cfunc(block, unsafe { rb_cFalseClass }, ID!(eq), rb_obj_equal as _, state) {
         return Some(fun.push_insn(block, hir::Insn::Const { val: hir::Const::Value(Qfalse) }));
     }
-    None
+    try_inline_float_cmp(fun, block, ID!(eq), BOP_EQ, recv, args, state)
 }
 
 /// Call the C function of the C method `klass#method_id` without pushing a frame, for callers that
