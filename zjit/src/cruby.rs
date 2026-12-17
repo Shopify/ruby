@@ -1954,6 +1954,7 @@ pub(crate) mod ids {
         name: rb_zjit_str_end_with
         name: rb_zjit_sym_start_with
         name: rb_zjit_sym_end_with
+        name: rb_zjit_set_include_p
         name: rb_zjit_str_include
         name: rb_ivar_get_at_no_ractor_check
         name: rb_jit_io_buffer_readable_ptr

@@ -1285,6 +1285,12 @@ set_i_include(VALUE set, VALUE item)
     return RBOOL(RSET_IS_MEMBER(set, item));
 }
 
+VALUE
+rb_zjit_set_include_p(VALUE set, VALUE item)
+{
+    return RBOOL(RSET_IS_MEMBER(set, item));
+}
+
 struct set_merge_args {
   VALUE set;
   set_table *into;

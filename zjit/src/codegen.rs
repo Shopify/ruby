@@ -1090,7 +1090,7 @@ fn gen_insn(cb: &mut CodeBlock, jit: &mut JITState, asm: &mut Assembler, functio
         &Insn::IsBlockParamModified { flags } => gen_is_block_param_modified(asm, opnd!(flags)),
         &Insn::GetBlockParam { ep_offset, level, state } => gen_getblockparam(jit, asm, function, ep_offset, level, &function.frame_state(state), false),
         &Insn::SymToProc { ep_offset, level, state } => gen_getblockparam(jit, asm, function, ep_offset, level, &function.frame_state(state), true),
-        &Insn::SetLocal { val, ep_offset, level, .. } => no_output!(gen_setlocal(asm, opnd!(val), function.type_of(val), ep_offset, level)),
+        &Insn::SetLocal { val, ep_offset, level, .. } => no_output!(gen_setlocal(jit, asm, opnd!(val), function.type_of(val), ep_offset, level)),
         Insn::GetConstant { klass, id, allow_nil, state } => gen_getconstant(jit, asm, function, opnd!(klass), *id, opnd!(allow_nil), &function.frame_state(*state)),
         Insn::GetConstantPath { ic, state } => gen_get_constant_path(jit, asm, function, *ic, &function.frame_state(*state)),
         Insn::GetClassVar { id, ic, state } => gen_getclassvar(jit, asm, function, *id, *ic, &function.frame_state(*state)),
@@ -1116,6 +1116,7 @@ fn gen_insn(cb: &mut CodeBlock, jit: &mut JITState, asm: &mut Assembler, functio
         &Insn::HashAset { hash, key, val, state } => { no_output!(gen_hash_aset(jit, asm, function, opnd!(hash), opnd!(key), opnd!(val), function.type_of(key), function.type_of(val), &function.frame_state(state))) },
         &Insn::HashHasKey { hash, key, state } => { gen_hash_has_key(jit, asm, function, opnd!(hash), opnd!(key), function.type_of(key), &function.frame_state(state)) },
         &Insn::HashFetch { hash, key, default, state } => { gen_hash_fetch(jit, asm, function, opnd!(hash), opnd!(key), default.map(|d| opnd!(d)), function.type_of(key), &function.frame_state(state)) },
+        &Insn::FiberStorageAref { storage, key, state } => { gen_fiber_storage_aref(jit, asm, function, opnd!(storage), opnd!(key), function.type_of(key), &function.frame_state(state)) },
         &Insn::ArrayPush { array, val, state } => { no_output!(gen_array_push(jit, asm, opnd!(array), opnd!(val), function.type_of(val), &function.frame_state(state))) },
         &Insn::ToNewArray { val, state } => { gen_to_new_array(jit, asm, function, opnd!(val), &function.frame_state(state)) },
         &Insn::ToArray { val, state } => { gen_to_array(jit, asm, function, opnd!(val), &function.frame_state(state)) },
@@ -1209,7 +1210,7 @@ fn gen_unbox_fixnum(asm: &mut Assembler, val: Opnd) -> Opnd {
 /// Set a local variable from a higher scope or the heap. `local_ep_offset` is in number of VALUEs.
 /// We generate this instruction with level=0 only when the local variable is on the heap, so we
 /// can't optimize the level=0 case using the SP register.
-fn gen_setlocal(asm: &mut Assembler, val: Opnd, val_type: Type, local_ep_offset: u32, level: u32) {
+fn gen_setlocal(jit: &mut JITState, asm: &mut Assembler, val: Opnd, val_type: Type, local_ep_offset: u32, level: u32) {
     let local_ep_offset = c_int::try_from(local_ep_offset).unwrap_or_else(|_| panic!("Could not convert local_ep_offset {local_ep_offset} to i32"));
     if level > 0 {
         gen_incr_counter(asm, Counter::vm_write_to_parent_iseq_local_count);
@@ -1218,14 +1219,34 @@ fn gen_setlocal(asm: &mut Assembler, val: Opnd, val_type: Type, local_ep_offset:
 
     // When we've proved that we're writing an immediate,
     // we can skip the write barrier.
+    let offset = -(SIZEOF_VALUE_I32 * local_ep_offset);
     if val_type.is_immediate() {
-        let offset = -(SIZEOF_VALUE_I32 * local_ep_offset);
         asm.mov(Opnd::mem(64, ep, offset), val);
     } else {
-        // We're potentially writing a reference to an IMEMO/env object,
-        // so take care of the write barrier with a function.
+        // Fast path: stack-allocated environments don't have VM_ENV_FLAG_WB_REQUIRED set,
+        // so write directly to ep[-local_ep_offset] without calling rb_vm_env_write.
+        let hir_block_id = asm.current_block().hir_block_id;
+        let rpo_idx = asm.current_block().rpo_index;
+        let slow_block = asm.new_block(hir_block_id, false, rpo_idx);
+        let done_block = asm.new_block(hir_block_id, false, rpo_idx);
+        let edge = |target| Target::Block(Box::new(lir::BranchEdge { target, args: vec![] }));
+
+        let env_flags = asm.load(Opnd::mem(VALUE_BITS, ep, SIZEOF_VALUE_I32 * (VM_ENV_DATA_INDEX_FLAGS as i32)));
+        asm.test(env_flags, Opnd::UImm(u64::from(VM_ENV_FLAG_WB_REQUIRED)));
+        asm.jnz(jit, edge(slow_block));
+        asm.mov(Opnd::mem(64, ep, offset), val);
+        asm.jmp(edge(done_block));
+
+        asm.set_current_block(slow_block);
+        let label = jit.get_label(asm, slow_block, hir_block_id);
+        asm.write_label(label);
         let local_index = -local_ep_offset;
         asm_ccall!(asm, rb_vm_env_write, ep, local_index.into(), val);
+        asm.jmp(edge(done_block));
+
+        asm.set_current_block(done_block);
+        let label = jit.get_label(asm, done_block, hir_block_id);
+        asm.write_label(label);
     }
 }
 
@@ -1879,27 +1900,21 @@ fn gen_hash_copy(asm: &mut Assembler, val: Opnd, state: &FrameState) -> lir::Opn
     asm_ccall!(asm, rb_hash_dup, val)
 }
 
-fn gen_hash_aref(jit: &mut JITState, asm: &mut Assembler, function: &Function, hash: Opnd, key: Opnd, key_type: Type, state: &FrameState) -> lir::Opnd {
-    // Fast path for ar_table hashes (<= 8 entries, stored inline inside RHash) when `key` cannot
-    // invoke a Ruby #hash method (any_hash() in hash.c handles Symbol, Fixnum, nil/true/false,
-    // and exact String purely in C). Since rb_any_cmp(a, b) returns 0 whenever a == b, an exact
-    // VALUE match against any pair's key is guaranteed to hit without calling rb_hash_aref.
-    let key_has_c_hash = key_type.is_subtype(types::Symbol)
+fn hash_key_is_non_flonum_imm(key_type: Type) -> bool {
+    key_type.is_subtype(types::StaticSymbol)
         || key_type.is_subtype(types::Fixnum)
         || key_type.is_subtype(types::NilClass)
         || key_type.is_subtype(types::TrueClass)
         || key_type.is_subtype(types::FalseClass)
-        || key_type.is_subtype(types::StringExact);
+}
 
-    if !key_has_c_hash {
-        gen_prepare_non_leaf_call(jit, asm, function, state);
-        return asm_ccall!(asm, rb_hash_aref, hash, key);
-    }
-
+fn gen_hash_aref(jit: &mut JITState, asm: &mut Assembler, function: &Function, hash: Opnd, key: Opnd, key_type: Type, state: &FrameState) -> lir::Opnd {
     let hir_block_id = asm.current_block().hir_block_id;
     let rpo_idx = asm.current_block().rpo_index;
+    let scan_start_block = asm.new_block(hir_block_id, false, rpo_idx);
     let empty_block = asm.new_block(hir_block_id, false, rpo_idx);
-    let loop_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let loop_imm_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let loop_any_block = asm.new_block(hir_block_id, false, rpo_idx);
     let hit_block = asm.new_block(hir_block_id, false, rpo_idx);
     let slow_block = asm.new_block(hir_block_id, false, rpo_idx);
     let done_block = asm.new_block(hir_block_id, false, rpo_idx);
@@ -1909,23 +1924,38 @@ fn gen_hash_aref(jit: &mut JITState, asm: &mut Assembler, function: &Function, h
     asm_comment!(asm, "Hash#[] ar_table fast path");
     let hash_val = asm.load_mem(hash);
     let key_val = asm.load_mem(key);
+
+    // If key isn't statically known to use C-only any_hash(), check at runtime for any immediate
+    // (Fixnum, Flonum, StaticSymbol, nil, true, false all hash in C without calling Ruby #hash).
+    if !hash_key_has_c_hash(key_type) {
+        asm.test(key_val, Opnd::UImm(RUBY_IMMEDIATE_MASK as u64));
+        asm.jnz(jit, edge(scan_start_block));
+        asm.cmp(key_val, Qfalse.into());
+        asm.je(jit, edge(scan_start_block));
+        asm.jmp(edge(slow_block));
+    } else {
+        asm.jmp(edge(scan_start_block));
+    }
+
+    asm.set_current_block(scan_start_block);
+    let label = jit.get_label(asm, scan_start_block, hir_block_id);
+    asm.write_label(label);
     let flags = asm.load(Opnd::mem(VALUE_BITS, hash_val, RUBY_OFFSET_RBASIC_FLAGS));
     asm.test(flags, Opnd::UImm(u64::from(RHASH_ST_TABLE_FLAG)));
     asm.jnz(jit, edge(slow_block));
 
-    // Extract ar_table bound (0..=8): bound = (flags & BOUND_MASK) >> BOUND_SHIFT.
-    // Multiply by 16 (sizeof(ar_table_pair)) via lshift 4; bound == 0 goes to empty_block.
     let bound = asm.and(flags, Opnd::UImm(u64::from(RHASH_AR_TABLE_BOUND_MASK)));
     let bound = asm.rshift(bound, Opnd::UImm(u64::from(RHASH_AR_TABLE_BOUND_SHIFT)));
     asm.cmp(bound, Opnd::UImm(0));
     asm.je(jit, edge(empty_block));
 
     let ptr_init = asm.lea(Opnd::mem(VALUE_BITS, hash_val, RUBY_OFFSET_RHASH_AR_PAIRS));
-    let byte_len = asm.lshift(bound, Opnd::UImm(4)); // sizeof(ar_table_pair) == 16
+    let byte_len = asm.lshift(bound, Opnd::UImm(4));
     let end_ptr = asm.add(ptr_init, byte_len);
-    asm.jmp(Target::Block(Box::new(lir::BranchEdge { target: loop_block, args: vec![ptr_init] })));
+    let first_loop = if hash_key_is_non_flonum_imm(key_type) { loop_imm_block } else { loop_any_block };
+    asm.jmp(Target::Block(Box::new(lir::BranchEdge { target: first_loop, args: vec![ptr_init] })));
 
-    // Empty ar_table: return ifnone directly unless RHASH_PROC_DEFAULT is set.
+    // Empty ar_table (or immediate-only miss): return ifnone directly unless RHASH_PROC_DEFAULT is set.
     asm.set_current_block(empty_block);
     let label = jit.get_label(asm, empty_block, hir_block_id);
     asm.write_label(label);
@@ -1934,9 +1964,36 @@ fn gen_hash_aref(jit: &mut JITState, asm: &mut Assembler, function: &Function, h
     let ifnone = asm.load(Opnd::mem(VALUE_BITS, hash_val, RUBY_OFFSET_RHASH_IFNONE));
     asm.jmp(done_edge(ifnone));
 
-    // Scan inline pairs: [ptr] == key -> hit!
-    asm.set_current_block(loop_block);
-    let label = jit.get_label(asm, loop_block, hir_block_id);
+    // Two-loop scan for non-Flonum immediate keys: if every pair_key has low 3 bits non-zero
+    // (StaticSymbol, Fixnum, nil, true, Qundef), no entry is a heap object that could have a
+    // custom #eql?, so a miss goes directly to empty_block (ifnone) with zero C calls!
+    asm.set_current_block(loop_imm_block);
+    let label = jit.get_label(asm, loop_imm_block, hir_block_id);
+    asm.write_label(label);
+    let ptr_imm = asm.new_block_param(VALUE_BITS);
+    asm.current_block().add_parameter(ptr_imm);
+    let pair_key_imm = asm.load(Opnd::mem(VALUE_BITS, ptr_imm, 0));
+    asm.cmp(pair_key_imm, key_val);
+    asm.je(jit, Target::Block(Box::new(lir::BranchEdge { target: hit_block, args: vec![ptr_imm] })));
+    let next_ptr_imm = asm.add(ptr_imm, Opnd::UImm(16));
+    asm.test(pair_key_imm, Opnd::UImm(RUBY_IMMEDIATE_MASK as u64));
+    let imm_cont_block = asm.new_block(hir_block_id, false, rpo_idx);
+    asm.jnz(jit, edge(imm_cont_block));
+    // Saw a heap object or Qfalse: finish scan in loop_any (or slow_block if at end).
+    asm.cmp(next_ptr_imm, end_ptr);
+    asm.jne(jit, Target::Block(Box::new(lir::BranchEdge { target: loop_any_block, args: vec![next_ptr_imm] })));
+    asm.jmp(edge(slow_block));
+
+    asm.set_current_block(imm_cont_block);
+    let label = jit.get_label(asm, imm_cont_block, hir_block_id);
+    asm.write_label(label);
+    asm.cmp(next_ptr_imm, end_ptr);
+    asm.jne(jit, Target::Block(Box::new(lir::BranchEdge { target: loop_imm_block, args: vec![next_ptr_imm] })));
+    asm.jmp(edge(empty_block));
+
+    // General scan: hit on exact VALUE match, miss falls back to rb_hash_aref.
+    asm.set_current_block(loop_any_block);
+    let label = jit.get_label(asm, loop_any_block, hir_block_id);
     asm.write_label(label);
     let ptr = asm.new_block_param(VALUE_BITS);
     asm.current_block().add_parameter(ptr);
@@ -1945,7 +2002,7 @@ fn gen_hash_aref(jit: &mut JITState, asm: &mut Assembler, function: &Function, h
     asm.je(jit, Target::Block(Box::new(lir::BranchEdge { target: hit_block, args: vec![ptr] })));
     let next_ptr = asm.add(ptr, Opnd::UImm(16));
     asm.cmp(next_ptr, end_ptr);
-    asm.jne(jit, Target::Block(Box::new(lir::BranchEdge { target: loop_block, args: vec![next_ptr] })));
+    asm.jne(jit, Target::Block(Box::new(lir::BranchEdge { target: loop_any_block, args: vec![next_ptr] })));
     asm.jmp(edge(slow_block));
 
     // Found matching key: load pair->val at [hit_ptr + 8].
@@ -1957,13 +2014,40 @@ fn gen_hash_aref(jit: &mut JITState, asm: &mut Assembler, function: &Function, h
     let val = asm.load(Opnd::mem(VALUE_BITS, hit_ptr, SIZEOF_VALUE_I32));
     asm.jmp(done_edge(val));
 
-    // Slow path: st_table, default_proc on empty hash, or ar_table miss.
+    // Slow path: st_table, default_proc, non-immediate unknown key, or heap-key ar_table miss.
     asm.set_current_block(slow_block);
     let label = jit.get_label(asm, slow_block, hir_block_id);
     asm.write_label(label);
     gen_prepare_non_leaf_call(jit, asm, function, state);
     let slow_val = asm_ccall!(asm, rb_hash_aref, hash_val, key_val);
     asm.jmp(done_edge(slow_val));
+
+    asm.set_current_block(done_block);
+    let label = jit.get_label(asm, done_block, hir_block_id);
+    asm.write_label(label);
+    let result = asm.new_block_param(VALUE_BITS);
+    asm.current_block().add_parameter(result);
+    result
+}
+
+fn gen_fiber_storage_aref(jit: &mut JITState, asm: &mut Assembler, function: &Function, storage: Opnd, key: Opnd, key_type: Type, state: &FrameState) -> lir::Opnd {
+    let hir_block_id = asm.current_block().hir_block_id;
+    let rpo_idx = asm.current_block().rpo_index;
+    let hash_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let done_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let done_edge = |val| Target::Block(Box::new(lir::BranchEdge { target: done_block, args: vec![val] }));
+
+    asm_comment!(asm, "Fiber.[] storage fast path");
+    let storage_val = asm.load_mem(storage);
+    asm.cmp(storage_val, Qnil.into());
+    asm.je(jit, done_edge(Qnil.into()));
+    asm.jmp(Target::Block(Box::new(lir::BranchEdge { target: hash_block, args: vec![] })));
+
+    asm.set_current_block(hash_block);
+    let label = jit.get_label(asm, hash_block, hir_block_id);
+    asm.write_label(label);
+    let val = gen_hash_aref(jit, asm, function, storage_val, key, key_type, state);
+    asm.jmp(done_edge(val));
 
     asm.set_current_block(done_block);
     let label = jit.get_label(asm, done_block, hir_block_id);
@@ -2051,14 +2135,11 @@ fn gen_hash_aset(jit: &mut JITState, asm: &mut Assembler, function: &Function, h
 }
 
 fn gen_hash_has_key(jit: &mut JITState, asm: &mut Assembler, function: &Function, hash: Opnd, key: Opnd, key_type: Type, state: &FrameState) -> lir::Opnd {
-    if !hash_key_has_c_hash(key_type) {
-        gen_prepare_non_leaf_call(jit, asm, function, state);
-        return asm_ccall!(asm, rb_hash_has_key, hash, key);
-    }
-
     let hir_block_id = asm.current_block().hir_block_id;
     let rpo_idx = asm.current_block().rpo_index;
-    let loop_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let scan_start_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let loop_imm_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let loop_any_block = asm.new_block(hir_block_id, false, rpo_idx);
     let slow_block = asm.new_block(hir_block_id, false, rpo_idx);
     let done_block = asm.new_block(hir_block_id, false, rpo_idx);
     let edge = |target| Target::Block(Box::new(lir::BranchEdge { target, args: vec![] }));
@@ -2067,6 +2148,20 @@ fn gen_hash_has_key(jit: &mut JITState, asm: &mut Assembler, function: &Function
     asm_comment!(asm, "Hash#key? ar_table fast path");
     let hash_val = asm.load_mem(hash);
     let key_val = asm.load_mem(key);
+
+    if !hash_key_has_c_hash(key_type) {
+        asm.test(key_val, Opnd::UImm(RUBY_IMMEDIATE_MASK as u64));
+        asm.jnz(jit, edge(scan_start_block));
+        asm.cmp(key_val, Qfalse.into());
+        asm.je(jit, edge(scan_start_block));
+        asm.jmp(edge(slow_block));
+    } else {
+        asm.jmp(edge(scan_start_block));
+    }
+
+    asm.set_current_block(scan_start_block);
+    let label = jit.get_label(asm, scan_start_block, hir_block_id);
+    asm.write_label(label);
     let flags = asm.load(Opnd::mem(VALUE_BITS, hash_val, RUBY_OFFSET_RBASIC_FLAGS));
     asm.test(flags, Opnd::UImm(u64::from(RHASH_ST_TABLE_FLAG)));
     asm.jnz(jit, edge(slow_block));
@@ -2079,10 +2174,34 @@ fn gen_hash_has_key(jit: &mut JITState, asm: &mut Assembler, function: &Function
     let ptr_init = asm.lea(Opnd::mem(VALUE_BITS, hash_val, RUBY_OFFSET_RHASH_AR_PAIRS));
     let byte_len = asm.lshift(bound, Opnd::UImm(4));
     let end_ptr = asm.add(ptr_init, byte_len);
-    asm.jmp(Target::Block(Box::new(lir::BranchEdge { target: loop_block, args: vec![ptr_init] })));
+    let first_loop = if hash_key_is_non_flonum_imm(key_type) { loop_imm_block } else { loop_any_block };
+    asm.jmp(Target::Block(Box::new(lir::BranchEdge { target: first_loop, args: vec![ptr_init] })));
 
-    asm.set_current_block(loop_block);
-    let label = jit.get_label(asm, loop_block, hir_block_id);
+    asm.set_current_block(loop_imm_block);
+    let label = jit.get_label(asm, loop_imm_block, hir_block_id);
+    asm.write_label(label);
+    let ptr_imm = asm.new_block_param(VALUE_BITS);
+    asm.current_block().add_parameter(ptr_imm);
+    let pair_key_imm = asm.load(Opnd::mem(VALUE_BITS, ptr_imm, 0));
+    asm.cmp(pair_key_imm, key_val);
+    asm.je(jit, done_edge(Qtrue.into()));
+    let next_ptr_imm = asm.add(ptr_imm, Opnd::UImm(16));
+    asm.test(pair_key_imm, Opnd::UImm(RUBY_IMMEDIATE_MASK as u64));
+    let imm_cont_block = asm.new_block(hir_block_id, false, rpo_idx);
+    asm.jnz(jit, edge(imm_cont_block));
+    asm.cmp(next_ptr_imm, end_ptr);
+    asm.jne(jit, Target::Block(Box::new(lir::BranchEdge { target: loop_any_block, args: vec![next_ptr_imm] })));
+    asm.jmp(edge(slow_block));
+
+    asm.set_current_block(imm_cont_block);
+    let label = jit.get_label(asm, imm_cont_block, hir_block_id);
+    asm.write_label(label);
+    asm.cmp(next_ptr_imm, end_ptr);
+    asm.jne(jit, Target::Block(Box::new(lir::BranchEdge { target: loop_imm_block, args: vec![next_ptr_imm] })));
+    asm.jmp(done_edge(Qfalse.into()));
+
+    asm.set_current_block(loop_any_block);
+    let label = jit.get_label(asm, loop_any_block, hir_block_id);
     asm.write_label(label);
     let ptr = asm.new_block_param(VALUE_BITS);
     asm.current_block().add_parameter(ptr);
@@ -2091,7 +2210,7 @@ fn gen_hash_has_key(jit: &mut JITState, asm: &mut Assembler, function: &Function
     asm.je(jit, done_edge(Qtrue.into()));
     let next_ptr = asm.add(ptr, Opnd::UImm(16));
     asm.cmp(next_ptr, end_ptr);
-    asm.jne(jit, Target::Block(Box::new(lir::BranchEdge { target: loop_block, args: vec![next_ptr] })));
+    asm.jne(jit, Target::Block(Box::new(lir::BranchEdge { target: loop_any_block, args: vec![next_ptr] })));
     asm.jmp(edge(slow_block));
 
     asm.set_current_block(slow_block);
@@ -2110,17 +2229,11 @@ fn gen_hash_has_key(jit: &mut JITState, asm: &mut Assembler, function: &Function
 }
 
 fn gen_hash_fetch(jit: &mut JITState, asm: &mut Assembler, function: &Function, hash: Opnd, key: Opnd, default: Option<Opnd>, key_type: Type, state: &FrameState) -> lir::Opnd {
-    if !hash_key_has_c_hash(key_type) {
-        gen_prepare_non_leaf_call(jit, asm, function, state);
-        return match default {
-            Some(default_val) => asm_ccall!(asm, rb_zjit_hash_fetch_default, hash, key, default_val),
-            None => asm_ccall!(asm, rb_hash_fetch, hash, key),
-        };
-    }
-
     let hir_block_id = asm.current_block().hir_block_id;
     let rpo_idx = asm.current_block().rpo_index;
-    let loop_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let scan_start_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let loop_imm_block = asm.new_block(hir_block_id, false, rpo_idx);
+    let loop_any_block = asm.new_block(hir_block_id, false, rpo_idx);
     let hit_block = asm.new_block(hir_block_id, false, rpo_idx);
     let slow_block = asm.new_block(hir_block_id, false, rpo_idx);
     let done_block = asm.new_block(hir_block_id, false, rpo_idx);
@@ -2131,6 +2244,20 @@ fn gen_hash_fetch(jit: &mut JITState, asm: &mut Assembler, function: &Function, 
     let hash_val = asm.load_mem(hash);
     let key_val = asm.load_mem(key);
     let default_val = default.map(|d| asm.load_mem(d));
+
+    if !hash_key_has_c_hash(key_type) {
+        asm.test(key_val, Opnd::UImm(RUBY_IMMEDIATE_MASK as u64));
+        asm.jnz(jit, edge(scan_start_block));
+        asm.cmp(key_val, Qfalse.into());
+        asm.je(jit, edge(scan_start_block));
+        asm.jmp(edge(slow_block));
+    } else {
+        asm.jmp(edge(scan_start_block));
+    }
+
+    asm.set_current_block(scan_start_block);
+    let label = jit.get_label(asm, scan_start_block, hir_block_id);
+    asm.write_label(label);
     let flags = asm.load(Opnd::mem(VALUE_BITS, hash_val, RUBY_OFFSET_RBASIC_FLAGS));
     asm.test(flags, Opnd::UImm(u64::from(RHASH_ST_TABLE_FLAG)));
     asm.jnz(jit, edge(slow_block));
@@ -2146,10 +2273,39 @@ fn gen_hash_fetch(jit: &mut JITState, asm: &mut Assembler, function: &Function, 
     let ptr_init = asm.lea(Opnd::mem(VALUE_BITS, hash_val, RUBY_OFFSET_RHASH_AR_PAIRS));
     let byte_len = asm.lshift(bound, Opnd::UImm(4));
     let end_ptr = asm.add(ptr_init, byte_len);
-    asm.jmp(Target::Block(Box::new(lir::BranchEdge { target: loop_block, args: vec![ptr_init] })));
+    let use_imm_miss = default_val.is_some() && hash_key_is_non_flonum_imm(key_type);
+    let first_loop = if use_imm_miss { loop_imm_block } else { loop_any_block };
+    asm.jmp(Target::Block(Box::new(lir::BranchEdge { target: first_loop, args: vec![ptr_init] })));
 
-    asm.set_current_block(loop_block);
-    let label = jit.get_label(asm, loop_block, hir_block_id);
+    asm.set_current_block(loop_imm_block);
+    let label = jit.get_label(asm, loop_imm_block, hir_block_id);
+    asm.write_label(label);
+    let ptr_imm = asm.new_block_param(VALUE_BITS);
+    asm.current_block().add_parameter(ptr_imm);
+    let pair_key_imm = asm.load(Opnd::mem(VALUE_BITS, ptr_imm, 0));
+    asm.cmp(pair_key_imm, key_val);
+    asm.je(jit, Target::Block(Box::new(lir::BranchEdge { target: hit_block, args: vec![ptr_imm] })));
+    let next_ptr_imm = asm.add(ptr_imm, Opnd::UImm(16));
+    asm.test(pair_key_imm, Opnd::UImm(RUBY_IMMEDIATE_MASK as u64));
+    let imm_cont_block = asm.new_block(hir_block_id, false, rpo_idx);
+    asm.jnz(jit, edge(imm_cont_block));
+    asm.cmp(next_ptr_imm, end_ptr);
+    asm.jne(jit, Target::Block(Box::new(lir::BranchEdge { target: loop_any_block, args: vec![next_ptr_imm] })));
+    asm.jmp(edge(slow_block));
+
+    asm.set_current_block(imm_cont_block);
+    let label = jit.get_label(asm, imm_cont_block, hir_block_id);
+    asm.write_label(label);
+    asm.cmp(next_ptr_imm, end_ptr);
+    asm.jne(jit, Target::Block(Box::new(lir::BranchEdge { target: loop_imm_block, args: vec![next_ptr_imm] })));
+    if let Some(d) = default_val {
+        asm.jmp(done_edge(d));
+    } else {
+        asm.jmp(edge(slow_block));
+    }
+
+    asm.set_current_block(loop_any_block);
+    let label = jit.get_label(asm, loop_any_block, hir_block_id);
     asm.write_label(label);
     let ptr = asm.new_block_param(VALUE_BITS);
     asm.current_block().add_parameter(ptr);
@@ -2158,7 +2314,7 @@ fn gen_hash_fetch(jit: &mut JITState, asm: &mut Assembler, function: &Function, 
     asm.je(jit, Target::Block(Box::new(lir::BranchEdge { target: hit_block, args: vec![ptr] })));
     let next_ptr = asm.add(ptr, Opnd::UImm(16));
     asm.cmp(next_ptr, end_ptr);
-    asm.jne(jit, Target::Block(Box::new(lir::BranchEdge { target: loop_block, args: vec![next_ptr] })));
+    asm.jne(jit, Target::Block(Box::new(lir::BranchEdge { target: loop_any_block, args: vec![next_ptr] })));
     asm.jmp(edge(slow_block));
 
     asm.set_current_block(hit_block);

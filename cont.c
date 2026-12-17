@@ -3804,6 +3804,18 @@ shared_fiber_pool_maximum_count(void)
     return maximum_count;
 }
 
+VALUE
+rb_zjit_cFiber(void)
+{
+    return rb_cFiber;
+}
+
+int32_t
+rb_zjit_fiber_cont_self_offset(void)
+{
+    return (int32_t)offsetof(rb_fiber_t, cont.self);
+}
+
 void
 Init_Cont(void)
 {

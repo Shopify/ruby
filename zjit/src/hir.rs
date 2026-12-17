@@ -973,6 +973,8 @@ pub enum FieldName {
     as_heap,
     fields_obj,
     thread_ptr,
+    ec_fiber_ptr,
+    ec_storage,
     len,
     SelfParam,
     /// A slot of the operand stack, counted from its bottom
@@ -1248,6 +1250,7 @@ pub enum Insn {
     HashAset { hash: InsnId, key: InsnId, val: InsnId, state: InsnId },
     HashHasKey { hash: InsnId, key: InsnId, state: InsnId },
     HashFetch { hash: InsnId, key: InsnId, default: Option<InsnId>, state: InsnId },
+    FiberStorageAref { storage: InsnId, key: InsnId, state: InsnId },
     HashDup { val: InsnId, state: InsnId },
     HashCopy { val: InsnId, state: InsnId },
 
@@ -1846,6 +1849,11 @@ macro_rules! for_each_operand_impl {
                 $visit_one!(*key);
                 $visit_one!(*state);
             }
+            Insn::FiberStorageAref { storage, key, state } => {
+                $visit_one!(*storage);
+                $visit_one!(*key);
+                $visit_one!(*state);
+            }
             Insn::HashFetch { hash, key, default, state } => {
                 $visit_one!(*hash);
                 $visit_one!(*key);
@@ -2110,6 +2118,7 @@ impl Insn {
             Insn::HashAset { .. } => effects::Any,
             Insn::HashHasKey { .. } => effects::Any,
             Insn::HashFetch { .. } => effects::Any,
+            Insn::FiberStorageAref { .. } => effects::Any,
             Insn::HashDup { .. } | Insn::HashCopy { .. } => allocates,
             Insn::ObjectAlloc { .. } => effects::Any,
             Insn::ObjectAllocClass { .. } => allocates,
@@ -2497,6 +2506,7 @@ impl<'a> std::fmt::Display for InsnPrinter<'a> {
             Insn::HashHasKey { hash, key, .. } => { write!(f, "HashHasKey {hash}, {key}")}
             Insn::HashFetch { hash, key, default: Some(d), .. } => { write!(f, "HashFetch {hash}, {key}, {d}")}
             Insn::HashFetch { hash, key, default: None, .. } => { write!(f, "HashFetch {hash}, {key}")}
+            Insn::FiberStorageAref { storage, key, .. } => { write!(f, "FiberStorageAref {storage}, {key}")}
             Insn::ObjectAlloc { val, .. } => { write!(f, "ObjectAlloc {val}") }
             &Insn::ObjectAllocClass { class, .. } => {
                 let class_name = get_class_name(class);
@@ -4246,6 +4256,7 @@ impl Function {
             Insn::HashAref { .. } => types::BasicObject,
             Insn::HashHasKey { .. } => types::BoolExact,
             Insn::HashFetch { .. } => types::BasicObject,
+            Insn::FiberStorageAref { .. } => types::BasicObject,
             Insn::NewHash { .. } => types::HashExact,
             Insn::HashDup { .. } | Insn::HashCopy { .. } => types::HashExact,
             Insn::NewRange { .. } => types::RangeExact,
@@ -5229,18 +5240,54 @@ impl Function {
         if !unsafe { rb_zjit_singleton_class_p(klass) } {
             self.push_insn(block, Insn::PatchPoint { invariant: Invariant::MethodRedefined { klass, method: mid, cme: lookup_cme }, state });
         }
-        let mid_opnd = self.push_insn(block, Insn::Const { val: Const::Value(unsafe { rb_id2sym(mid) }) });
-        let recv_cme = self.push_insn(block, Insn::CCall {
+        let (call_block, miss_block, join_block) = (self.new_block(insn_idx), self.new_block(insn_idx), self.new_block(insn_idx));
+        let cme_lookup_block = self.new_block(insn_idx);
+        let edge = |target| BranchEdge { target, args: vec![] };
+
+        // Fast path: check cd->cc->klass == CLASS_OF(recv) && cd->cc->cme_ == lookup_cme inline
+        // before calling C rb_zjit_cached_cme (23M+ calls/500 req on SFR!).
+        let cd_cc_check_block = if self.is_a(recv, types::HeapBasicObject) {
+            block
+        } else {
+            let heap_block = self.new_block(insn_idx);
+            self.push_insn(block, Insn::CondBranchHasType(Box::new(CondBranchHasTypeData {
+                val: recv, expected: types::HeapBasicObject, if_true: edge(heap_block), if_false: edge(cme_lookup_block),
+            })));
+            heap_block
+        };
+        let heap_recv = if self.is_a(recv, types::HeapBasicObject) {
+            recv
+        } else {
+            self.push_insn_typed(cd_cc_check_block, Insn::RefineType { val: recv, new_type: types::HeapBasicObject })
+        };
+        let load_typed = |fun: &mut Self, b: BlockId, r: InsnId, id: FieldName, offset: i32, ty: Type| {
+            fun.push_insn_typed(b, Insn::LoadField { recv: r, id, offset, return_type: ty, num_bits: ty.num_bits() })
+        };
+        let recv_klass = load_typed(self, cd_cc_check_block, heap_recv, FieldName::RBASIC_KLASS, RUBY_OFFSET_RBASIC_KLASS, types::CUInt64);
+        let cd_ptr = self.push_insn_typed(cd_cc_check_block, Insn::Const { val: Const::CPtr(cd.cast()) });
+        let cc = load_typed(self, cd_cc_check_block, cd_ptr, FieldName::cd_cc, i32::try_from(RUBY_OFFSET_CD_CC).unwrap(), types::CPtr);
+        let cc_klass = load_typed(self, cd_cc_check_block, cc, FieldName::cc_klass, i32::try_from(RUBY_OFFSET_CC_KLASS).unwrap(), types::CUInt64);
+        let klass_ok = self.push_insn_typed(cd_cc_check_block, Insn::IsBitEqual { left: recv_klass, right: cc_klass });
+        let cc_cme_block = self.new_block(insn_idx);
+        self.push_insn(cd_cc_check_block, Insn::CondBranch { val: klass_ok, if_true: edge(cc_cme_block), if_false: edge(cme_lookup_block) });
+
+        let cc_cme = load_typed(self, cc_cme_block, cc, FieldName::cc_cme, i32::try_from(RUBY_OFFSET_CC_CME).unwrap(), types::RubyValue);
+        let expected_cme_fast = self.push_insn_typed(cc_cme_block, Insn::Const { val: Const::Value(VALUE::from(lookup_cme)) });
+        let cme_ok_fast = self.push_insn_typed(cc_cme_block, Insn::IsBitEqual { left: cc_cme, right: expected_cme_fast });
+        self.push_insn(cc_cme_block, Insn::CondBranch { val: cme_ok_fast, if_true: edge(call_block), if_false: edge(cme_lookup_block) });
+
+        // Slow lookup: cd->cc missed (e.g. second class at polymorphic site); query class cc_tbl.
+        let mid_opnd = self.push_insn(cme_lookup_block, Insn::Const { val: Const::Value(unsafe { rb_id2sym(mid) }) });
+        let recv_cme = self.push_insn(cme_lookup_block, Insn::CCall {
             cfunc: rb_zjit_cached_cme as *const u8, recv, args: vec![mid_opnd],
             name: ID!(rb_zjit_cached_cme), owner: Qnil, return_type: types::RubyValue, elidable: false,
         });
-        let expected_cme = self.push_insn(block, Insn::Const { val: Const::Value(VALUE::from(lookup_cme)) });
-        let is_expected = self.push_insn(block, Insn::IsBitEqual { left: recv_cme, right: expected_cme });
-        let (call_block, miss_block, join_block) = (self.new_block(insn_idx), self.new_block(insn_idx), self.new_block(insn_idx));
-        self.push_insn(block, Insn::CondBranch {
+        let expected_cme = self.push_insn(cme_lookup_block, Insn::Const { val: Const::Value(VALUE::from(lookup_cme)) });
+        let is_expected = self.push_insn(cme_lookup_block, Insn::IsBitEqual { left: recv_cme, right: expected_cme });
+        self.push_insn(cme_lookup_block, Insn::CondBranch {
             val: is_expected,
-            if_true: BranchEdge { target: call_block, args: vec![] },
-            if_false: BranchEdge { target: miss_block, args: vec![] },
+            if_true: edge(call_block),
+            if_false: edge(miss_block),
         });
 
         let result = match target {
@@ -10373,6 +10420,7 @@ impl Function {
             | Insn::HashAset { hash, .. }
             | Insn::HashHasKey { hash, .. }
             | Insn::HashFetch { hash, .. } => self.assert_subtype(insn_id, hash, types::HashExact),
+            Insn::FiberStorageAref { .. } => Ok(()),
             Insn::HashDup { val, .. } | Insn::HashCopy { val, .. } => self.assert_subtype(insn_id, val, types::HashExact),
             // Other
             Insn::ObjectAllocClass { class, .. } => {

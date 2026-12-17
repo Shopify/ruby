@@ -73,12 +73,16 @@ struct rb_zjit_runtime_offsets {
     int32_t ractor_objspace;
     int32_t rclass_superclass_depth;
     int32_t rclass_superclasses;
+    int32_t ec_fiber_ptr;
+    int32_t ec_storage;
 };
 const struct rb_zjit_runtime_offsets rb_zjit_runtime_offsets = {
     .ractor_newobj_cache = offsetof(rb_ractor_t, newobj_cache),
     .ractor_objspace = offsetof(rb_ractor_t, objspace),
     .rclass_superclass_depth = offsetof(struct RClass_and_rb_classext_t, classext.superclass_depth),
     .rclass_superclasses = offsetof(struct RClass_and_rb_classext_t, classext.superclasses),
+    .ec_fiber_ptr = offsetof(rb_execution_context_t, fiber_ptr),
+    .ec_storage = offsetof(rb_execution_context_t, storage),
 };
 
 uint16_t

@@ -334,6 +334,12 @@ pub fn init() -> Annotations {
     annotate!(rb_cTrueClass, "to_s", inline_trueclass_to_s);
     let thread_singleton = unsafe { rb_singleton_class(rb_cThread) };
     annotate!(thread_singleton, "current", inline_thread_current, types::BasicObject, no_gc, leaf);
+    let fiber_singleton = unsafe { rb_singleton_class(rb_zjit_cFiber()) };
+    annotate!(fiber_singleton, "current", inline_fiber_current, types::BasicObject, no_gc, leaf);
+    annotate!(fiber_singleton, "[]", inline_fiber_storage_aref);
+    annotate!(rb_cSet, "include?", inline_set_include, types::BoolExact);
+    annotate!(rb_cSet, "member?", inline_set_include, types::BoolExact);
+    annotate!(rb_cSet, "===", inline_set_include, types::BoolExact);
 
     annotate_builtin!(rb_cInteger, "zero?", types::BoolExact);
     annotate_builtin!(rb_cInteger, "even?", types::BoolExact);
@@ -452,6 +458,52 @@ fn inline_thread_current(fun: &mut hir::Function, block: hir::BlockId, _recv: hi
     // You can make subclasses...
     let thread_self = fun.load_field(block, thread_ptr, FieldName::SelfParam, RUBY_OFFSET_THREAD_SELF, types::BasicObject);
     Some(thread_self)
+}
+
+fn inline_fiber_current(fun: &mut hir::Function, block: hir::BlockId, _recv: hir::InsnId, args: &[hir::InsnId], _state: hir::InsnId) -> Option<hir::InsnId> {
+    let &[] = args else { return None; };
+    let ec = fun.push_insn(block, hir::Insn::LoadEC);
+    let fiber_ptr = fun.load_field(block, ec, FieldName::ec_fiber_ptr, unsafe { rb_zjit_runtime_offsets.ec_fiber_ptr }, types::CPtr);
+    let fiber_self = fun.load_field(block, fiber_ptr, FieldName::SelfParam, unsafe { rb_zjit_fiber_cont_self_offset() }, types::BasicObject);
+    Some(fiber_self)
+}
+
+fn inline_fiber_storage_aref(fun: &mut hir::Function, block: hir::BlockId, _recv: hir::InsnId, args: &[hir::InsnId], state: hir::InsnId) -> Option<hir::InsnId> {
+    let &[key] = args else { return None; };
+    if !fun.is_a(key, types::Symbol) {
+        return None;
+    }
+    let ec = fun.push_insn(block, hir::Insn::LoadEC);
+    let storage = fun.load_field(block, ec, FieldName::ec_storage, unsafe { rb_zjit_runtime_offsets.ec_storage }, types::BasicObject);
+    Some(fun.push_insn(block, hir::Insn::FiberStorageAref { storage, key, state }))
+}
+
+fn inline_set_include(fun: &mut hir::Function, block: hir::BlockId, recv: hir::InsnId, args: &[hir::InsnId], state: hir::InsnId) -> Option<hir::InsnId> {
+    let &[item] = args else { return None; };
+    let item_type = fun.type_of(item);
+    let item_has_c_hash = item_type.is_subtype(types::Symbol)
+        || item_type.is_subtype(types::Fixnum)
+        || item_type.is_subtype(types::NilClass)
+        || item_type.is_subtype(types::TrueClass)
+        || item_type.is_subtype(types::FalseClass)
+        || item_type.is_subtype(types::StringExact);
+    if !item_has_c_hash {
+        return None;
+    }
+    let set_type = Type::from_class_inexact(unsafe { rb_cSet });
+    if !fun.likely_a(recv, set_type, state) {
+        return None;
+    }
+    let recv = fun.coerce_to(block, recv, set_type, state);
+    Some(fun.push_insn(block, hir::Insn::CCall {
+        cfunc: rb_zjit_set_include_p as *const u8,
+        recv,
+        args: vec![item],
+        name: ID!(rb_zjit_set_include_p),
+        owner: unsafe { rb_cSet },
+        return_type: types::BoolExact,
+        elidable: false,
+    }))
 }
 
 fn inline_kernel_itself(_fun: &mut hir::Function, _block: hir::BlockId, recv: hir::InsnId, args: &[hir::InsnId], _state: hir::InsnId) -> Option<hir::InsnId> {
