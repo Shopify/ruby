@@ -167,10 +167,10 @@ class Test_GCMalloc < Test::Unit::TestCase
     # Ruby 4.0 lets lazy-sweep frees reduce malloc_increase before deciding
     # whether another malloc GC is needed. Keep the child free of test/unit's
     # boot allocations to make the sweep window deterministic.
-    assert_in_out_err([env, '-W0', '-r-test-/gc/malloc'], <<~RUBY, ['sweeping:0:5000'], [])
+    assert_in_out_err([env, '-W0', '-r-test-/gc/malloc'], <<~RUBY, ['sweeping:0:10000'], [])
       begin
         GC.disable
-        strings = Array.new(10_000) { String.new(capacity: 4096) }
+        strings = Array.new(20_000) { String.new(capacity: 4096) }
         kept = strings.each_slice(2).map(&:first)
         strings = nil
         GC.enable
