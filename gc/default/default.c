@@ -209,7 +209,7 @@ rb_hrtime_sub(rb_hrtime_t a, rb_hrtime_t b)
 #define GC_MALLOC_LIMIT_MIN (16 * 1024 * 1024 /* 16MB */)
 #endif
 #ifndef GC_MALLOC_LIMIT_MAX
-#define GC_MALLOC_LIMIT_MAX (32 * 1024 * 1024 /* 32MB */)
+#define GC_MALLOC_LIMIT_MAX (96 * 1024 * 1024 /* 96MB */)
 #endif
 #ifndef GC_MALLOC_LIMIT_GROWTH_FACTOR
 #define GC_MALLOC_LIMIT_GROWTH_FACTOR 1.4
