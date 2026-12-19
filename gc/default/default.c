@@ -3274,6 +3274,7 @@ static void
 gc_continue(rb_objspace_t *objspace, rb_heap_t *heap)
 {
     unsigned int lock_lev;
+    if (dont_gc_val()) return;
     bool needs_gc = is_incremental_marking(objspace) || needs_continue_sweeping(objspace, heap);
     if (!needs_gc) return;
 
@@ -3301,6 +3302,14 @@ heap_prepare(rb_objspace_t *objspace, rb_heap_t *heap)
     if (heap->total_slots < objspace_heap_init_bytes(objspace) / heap->slot_size &&
             heap->sweeping_page == NULL) {
         heap_page_allocate_and_initialize_force(objspace, heap);
+        GC_ASSERT(heap->free_pages != NULL);
+        return;
+    }
+
+    if (dont_gc_val()) {
+        if (!heap_page_allocate_and_initialize(objspace, heap)) {
+            heap_page_allocate_and_initialize_force(objspace, heap);
+        }
         GC_ASSERT(heap->free_pages != NULL);
         return;
     }
@@ -3673,7 +3682,7 @@ newobj_refill(rb_objspace_t *objspace, size_t heap_idx)
     if (is_incremental_marking(objspace)) {
         /* The fast path sends us here at every region, which is far more often than the
          * step size, so step only once the regions add up to it. */
-        if (objspace->incremental_mark_step_allocated_slots >= INCREMENTAL_MARK_STEP_ALLOCATIONS) {
+        if (!dont_gc_val() && objspace->incremental_mark_step_allocated_slots >= INCREMENTAL_MARK_STEP_ALLOCATIONS) {
             gc_continue(objspace, heap);
             objspace->incremental_mark_step_allocated_slots = 0;
         }

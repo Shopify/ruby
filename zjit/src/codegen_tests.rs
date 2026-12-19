@@ -2939,6 +2939,37 @@ fn test_non_compiling_paths_keep_gc_enabled() {
 }
 
 #[test]
+fn test_compile_preserves_lazy_sweep() {
+    set_call_threshold(10);
+    assert_snapshot!(inspect(r#"
+        def lazy_sweep_pending?
+          10.times do
+            100_000.times { "x" * 20 }
+            GC.start(immediate_sweep: false)
+            return true if GC.latest_gc_info(:state) == :sweeping
+          end
+          false
+        end
+
+        module LazySweepMixin
+          def mixed(x) = x + 1
+        end
+
+        class LazySweepTarget
+          include LazySweepMixin
+          def leaf(x) = mixed(x) * 2
+          def caller_fn(x) = leaf(x) + 1
+        end
+
+        t = LazySweepTarget.new
+        pending = lazy_sweep_pending?
+        res = nil
+        15.times { res = t.caller_fn(1) }
+        [pending, res, GC.latest_gc_info(:state)]
+    "#), @"[true, 5, :sweeping]");
+}
+
+#[test]
 fn test_no_ep_escape_side_exit_restores_locals_while_oom() {
     // A regression test for stub compilation failures on OOM. At the time of writing, functions
     // patched by NoEPEscape is unsafe to enter (FrameState used without_locals() which doesn't
