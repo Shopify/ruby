@@ -1151,12 +1151,12 @@ where
     with_vm_lock_impl(loc, false, func)
 }
 
-/// Run `func` with Ruby GC disabled, restoring its previous state afterward.
+/// Run `func` with Ruby GC disabled without finishing lazy sweeping, restoring its previous state afterward.
 pub fn with_gc_disabled<R>(func: impl FnOnce() -> R) -> R {
-    let gc_was_disabled = unsafe { rb_gc_disable() }.test();
+    let gc_was_disabled = unsafe { rb_gc_local_disable_no_rest() }.test();
     let ret = func();
     if !gc_was_disabled {
-        unsafe { rb_gc_enable(); }
+        unsafe { rb_gc_local_enable(); }
     }
     ret
 }
@@ -1177,7 +1177,7 @@ where
     //   2. If we yield to the GC while compiling, it re-enters our mark and update functions.
     //      This breaks `&mut` exclusivity since mark functions derive fresh `&mut` from statics
     //      while there is a stack frame below it that has an overlapping `&mut`. That's UB.
-    let gc_disabled_pre_call = !disable_gc || unsafe { rb_gc_disable() }.test();
+    let gc_disabled_pre_call = !disable_gc || unsafe { rb_gc_local_disable_no_rest() }.test();
 
     #[cfg(debug_assertions)]
     let gc_count = (!disable_gc).then(|| unsafe { rb_gc_count() });
@@ -1205,7 +1205,7 @@ where
 
     unsafe {
         if !gc_disabled_pre_call {
-            rb_gc_enable();
+            rb_gc_local_enable();
         }
         rb_jit_vm_unlock(&mut recursive_lock_level, file, line);
     };

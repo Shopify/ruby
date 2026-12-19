@@ -2939,6 +2939,78 @@ fn test_non_compiling_paths_keep_gc_enabled() {
 }
 
 #[test]
+fn test_compile_preserves_lazy_sweep() {
+    set_call_threshold(10);
+    assert_snapshot!(inspect(r#"
+        def lazy_sweep_pending?
+          10.times do
+            100_000.times { "x" * 20 }
+            GC.start(immediate_sweep: false)
+            return true if GC.latest_gc_info(:state) == :sweeping
+          end
+          false
+        end
+
+        module LazySweepMixin
+          def mixed(x) = x + 1
+        end
+
+        class LazySweepTarget
+          include LazySweepMixin
+          def leaf(x) = mixed(x) * 2
+          def caller_fn(x) = leaf(x) + 1
+        end
+
+        t = LazySweepTarget.new
+        pending = lazy_sweep_pending?
+        res = nil
+        15.times { res = t.caller_fn(1) }
+        [pending, res, GC.latest_gc_info(:state)]
+    "#), @"[true, 5, :sweeping]");
+}
+
+#[test]
+fn test_compile_page_allocation_during_lazy_sweep() {
+    set_call_threshold(10);
+    assert_snapshot!(inspect(r#"
+        module LazySweepPageMixin
+          60.times { |k| eval "def m_#{k}(x) = x + #{k}" }
+        end
+
+        classes = Array.new(40) do
+          Class.new do
+            include LazySweepPageMixin
+            body = (0...60).map { |k| "s += m_#{k}(x)" }.join("\n")
+            class_eval "def work(flag, x); s = 0; if flag; #{body}; end; s; end"
+          end
+        end
+        objs = classes.map(&:new)
+        objs.each { |o| 8.times { o.work(false, 1) }; o.work(true, 1) }
+
+        module LazySweepPageMixin
+          60.times { |k| eval "def m_#{k}(x) = x + #{k + 1}" }
+        end
+
+        s_cls = Struct.new(:a, :b)
+        keep = Array.new(200_000) { s_cls.new(1, 2) }
+        keep.each_index { |k| keep[k] = nil if k.odd? }
+        GC.start(immediate_sweep: false)
+
+        i = 0
+        while i < 40
+          objs[i].work(false, 1)
+          i += 1
+        end
+
+        GC.verify_internal_consistency
+        GC.start(full_mark: true, immediate_mark: true, immediate_sweep: true)
+        GC.verify_internal_consistency
+        expected = (0...60).sum { |k| 1 + k + 1 }
+        objs.all? { |o| o.work(true, 1) == expected }
+    "#), @"true");
+}
+
+#[test]
 fn test_no_ep_escape_side_exit_restores_locals_while_oom() {
     // A regression test for stub compilation failures on OOM. At the time of writing, functions
     // patched by NoEPEscape is unsafe to enter (FrameState used without_locals() which doesn't
