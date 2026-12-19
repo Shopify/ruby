@@ -1167,7 +1167,7 @@ where
     //   2. If we yield to the GC while compiling, it re-enters our mark and update functions.
     //      This breaks `&mut` exclusivity since mark functions derive fresh `&mut` from statics
     //      while there is a stack frame below it that has an overlapping `&mut`. That's UB.
-    let gc_disabled_pre_call = !disable_gc || unsafe { rb_gc_disable() }.test();
+    let gc_disabled_pre_call = !disable_gc || unsafe { rb_gc_local_disable_no_rest() }.test();
 
     let ret = match catch_unwind(func) {
         Ok(result) => result,
@@ -1189,7 +1189,7 @@ where
 
     unsafe {
         if !gc_disabled_pre_call {
-            rb_gc_enable();
+            rb_gc_local_enable();
         }
         rb_jit_vm_unlock(&mut recursive_lock_level, file, line);
     };
@@ -1200,37 +1200,24 @@ where
 /// The VM lock held while running [with_vm_lock_lazy_barrier]'s closure.
 pub struct VmLock {
     barrier: bool,
-    gc_disabled: bool,
-    gc_was_disabled: bool,
 }
 
 impl VmLock {
-    /// Stop other Ractors, e.g. to read classes that they may change without the VM lock.
-    /// Releases the VM lock while waiting for them, so recheck anything read under it
-    /// before this call.
+    /// Stop other Ractors, e.g. to read classes that they may change without the VM lock
+    /// or to patch machine code. Releases the VM lock while waiting for them, so recheck
+    /// anything read under it before this call.
     pub fn barrier(&mut self) {
         if !self.barrier {
             unsafe { rb_vm_barrier() };
             self.barrier = true;
         }
     }
-
-    /// Stop other Ractors so code can be patched and disable GC, as [with_vm_lock] does.
-    /// Disabling GC finishes lazy sweeping, so call [VmLock::barrier] instead when there may
-    /// be no code to patch.
-    pub fn barrier_and_disable_gc(&mut self) {
-        self.barrier();
-        if !self.gc_disabled {
-            self.gc_was_disabled = unsafe { rb_gc_disable() }.test();
-            self.gc_disabled = true;
-        }
-    }
 }
 
 /// Acquire the VM lock without stopping other Ractors and run `func`. Enough to read or
 /// update [crate::invariants::Invariants], whose writers all hold the VM lock; `func` must
-/// call [VmLock::barrier_and_disable_gc] before patching code. GC stays enabled until then, so
-/// `func` must not allocate Ruby objects before it.
+/// call [VmLock::barrier] before patching code. GC stays enabled, so `func` must not
+/// allocate Ruby objects.
 pub fn with_vm_lock_lazy_barrier<F, R>(loc: SourceLocation, func: F) -> R
 where
     F: FnOnce(&mut VmLock) -> R,
@@ -1240,7 +1227,7 @@ where
     let mut recursive_lock_level: c_uint = 0;
 
     unsafe { rb_jit_vm_lock(&mut recursive_lock_level, file, line) };
-    let mut lock = VmLock { barrier: false, gc_disabled: false, gc_was_disabled: false };
+    let mut lock = VmLock { barrier: false };
 
     let ret = match catch_unwind(AssertUnwindSafe(|| func(&mut lock))) {
         Ok(result) => result,
@@ -1261,9 +1248,6 @@ where
     };
 
     unsafe {
-        if lock.gc_disabled && !lock.gc_was_disabled {
-            rb_gc_enable();
-        }
         rb_jit_vm_unlock(&mut recursive_lock_level, file, line);
     }
 

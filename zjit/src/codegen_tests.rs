@@ -2843,7 +2843,7 @@ fn test_stub_hit_keeps_gc_enabled_only_for_uncompilable_callees() {
 // This test depends on how the GC paces lazy sweeping, so it may go flaky when that changes.
 // It only checks a performance property, so feel free to remove it then.
 #[test]
-fn test_constant_state_changed_disables_gc_only_to_patch() {
+fn test_constant_state_changed_preserves_lazy_sweep() {
     set_call_threshold(100);
     assert_snapshot!(inspect(r#"
         def lazy_sweep_pending?
@@ -2859,7 +2859,6 @@ fn test_constant_state_changed_disables_gc_only_to_patch() {
         def read_const = HookTestPatched
         200.times { read_const }
 
-        # Disabling the GC would finish the lazy sweep, which leaves the GC state :none
         pending = lazy_sweep_pending?
         Object.const_set(:HookTestConst, 1)
         nothing_to_patch = [pending, GC.latest_gc_info(:state)]
@@ -2870,11 +2869,62 @@ fn test_constant_state_changed_disables_gc_only_to_patch() {
         other.const_set(:HookTestPatched, 2)
         all_kept = [pending, GC.latest_gc_info(:state)]
 
-        # Patching the code that reads the constant takes the barrier, which disables the GC
+        # Patching the code that reads the constant does not finish lazy sweeping
         pending = lazy_sweep_pending?
         Object.send(:remove_const, :HookTestPatched)
         [nothing_to_patch, all_kept, [pending, GC.latest_gc_info(:state)]]
-    "#), @"[[true, :sweeping], [true, :sweeping], [true, :none]]");
+    "#), @"[[true, :sweeping], [true, :sweeping], [true, :sweeping]]");
+}
+
+#[test]
+fn test_compile_and_ep_escape_preserve_lazy_sweep() {
+    set_call_threshold(10);
+    assert_snapshot!(inspect(r#"
+        def lazy_sweep_pending?
+          10.times do
+            100_000.times { "x" * 20 }
+            GC.start(immediate_sweep: false)
+            return true if GC.latest_gc_info(:state) == :sweeping
+          end
+          false
+        end
+
+        module LazySweepMixin
+          def mixed(x) = x + 1
+        end
+
+        class LazySweepTarget
+          include LazySweepMixin
+          def leaf(x) = mixed(x) * 2
+          def caller_fn(x) = leaf(x) + 1
+        end
+
+        def escape_uncompiled(x)
+          Proc.new { x + 1 }.call
+        end
+
+        def escape_compiled(x, esc)
+          return Proc.new { x + 1 }.call if esc
+          x + 1
+        end
+
+        15.times { escape_compiled(1, false) }
+        t = LazySweepTarget.new
+
+        p1 = lazy_sweep_pending?
+        15.times { t.caller_fn(1) }
+        after_compile = [p1, GC.latest_gc_info(:state)]
+
+        p2 = lazy_sweep_pending?
+        escape_uncompiled(1)
+        after_uncompiled_ep = [p2, GC.latest_gc_info(:state)]
+
+        p3 = lazy_sweep_pending?
+        escape_compiled(1, true)
+        after_compiled_ep = [p3, GC.latest_gc_info(:state)]
+
+        [after_compile, after_uncompiled_ep, after_compiled_ep]
+    "#), @"[[true, :sweeping], [true, :sweeping], [true, :sweeping]]");
 }
 
 #[test]
