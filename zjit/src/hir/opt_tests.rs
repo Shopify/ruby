@@ -2547,15 +2547,15 @@ mod hir_opt_tests {
         bb9():
           PatchPoint NoSingletonClass(A@0x1008)
           PatchPoint MethodRedefined(A@0x1008, foo@0x1010, cme:0x1018)
-          v179:Fixnum[1] = Const Value(1)
-          Jump bb7(v179)
+          v189:Fixnum[1] = Const Value(1)
+          Jump bb7(v189)
         bb10():
           CondBranchHasType v15, ObjectSubclass[class_exact:B], bb11(), bb8()
         bb11():
           PatchPoint NoSingletonClass(B@0x1040)
           PatchPoint MethodRedefined(B@0x1040, foo@0x1010, cme:0x1048)
-          v183:Fixnum[2] = Const Value(2)
-          Jump bb7(v183)
+          v193:Fixnum[2] = Const Value(2)
+          Jump bb7(v193)
         bb8():
           v32:BasicObject = Send v15, :foo # SendFallbackReason: Send: polymorphic fallback
           Jump bb7(v32)
@@ -2563,10 +2563,10 @@ mod hir_opt_tests {
           PatchPoint NoEPEscape(open_uri)
           v40:NilClass = Const Value(nil)
           PatchPoint MethodRedefined(NilClass@0x1070, ==@0x1078, cme:0x1080)
-          v186:NilClass = GuardType v16, NilClass recompile
-          v140:StaticSymbol[:ok] = Const Value(VALUE(0x10a8))
+          v196:NilClass = GuardType v16, NilClass recompile
+          v150:StaticSymbol[:ok] = Const Value(VALUE(0x10a8))
           CheckInterrupts
-          Return v140
+          Return v150
         ");
     }
 
@@ -10489,7 +10489,7 @@ mod hir_opt_tests {
           Jump bb3(v6, v7)
         bb3(v9:BasicObject, v10:BasicObject):
           v14:StringExact[VALUE(0x1008)] = Const Value(VALUE(0x1008))
-          v18:ArrayExact = GuardType v10, ArrayExact
+          v18:ArrayExact = GuardType v10, ArrayExact recompile
           PatchPoint NoSingletonClass(Array@0x1010)
           PatchPoint MethodRedefined(Array@0x1010, to_s@0x1018, cme:0x1020)
           v42:BasicObject = CCallWithFrame v18, :Array#to_s@0x1048
@@ -10534,7 +10534,7 @@ mod hir_opt_tests {
         bb3(v9:BasicObject, v10:BasicObject):
           v14:StringExact[VALUE(0x1008)] = Const Value(VALUE(0x1008))
           PatchPoint MethodRedefined(Integer@0x1010, to_s@0x1018, cme:0x1020)
-          v20:Fixnum = GuardType v10, Fixnum
+          v20:Fixnum = GuardType v10, Fixnum recompile
           v21:StringExact = FixnumToString v20
           PatchPoint NoEPEscape(test)
           v32:StringExact = StringConcat v14, v21
@@ -10570,7 +10570,7 @@ mod hir_opt_tests {
         bb3(v9:BasicObject, v10:BasicObject):
           v14:StringExact[VALUE(0x1008)] = Const Value(VALUE(0x1008))
           PatchPoint MethodRedefined(#<Class:ObjToStringModule>@0x1010, to_s@0x1018, cme:0x1020)
-          v20:ClassSubclass[class_exact:#<Class:ObjToStringModule>] = GuardType v10, ClassSubclass[class_exact:#<Class:ObjToStringModule>]
+          v20:ClassSubclass[class_exact:#<Class:ObjToStringModule>] = GuardType v10, ClassSubclass[class_exact:#<Class:ObjToStringModule>] recompile
           v21:String|NilClass = CCall v20, :rb_mod_name@0x1048
           v22:String = GuardType v21, String recompile
           PatchPoint NoEPEscape(test)
@@ -10666,6 +10666,67 @@ mod hir_opt_tests {
     }
 
     #[test]
+    fn test_objtostring_module_guard_failure_recompiles() {
+        set_num_exits_until_invalidate(1);
+        set_max_versions(2);
+        eval(r##"
+            class ModA; end
+            class ModB; end
+            def test(a) = "#{a} query"
+            test(ModA)
+            test(ModA)
+        "##);
+        let iseq = crate::cruby::with_rubyvm(|| get_method_iseq("self", "test"));
+        assert_eq!(1, crate::payload::get_or_create_iseq_payload(iseq).versions.len());
+
+        eval(r##"
+            test(ModB)
+            test(ModB)
+            test(ModB)
+        "##);
+        assert_eq!(2, crate::payload::get_or_create_iseq_payload(iseq).versions.len());
+        assert_snapshot!(hir_string("test"), @"
+        fn test@<compiled>:4:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :a@0x1000
+          Jump bb3(v1, v3)
+        bb2():
+          EntryPoint JIT(0)
+          v6:BasicObject = LoadArg :self@0
+          v7:BasicObject = LoadArg :a@1
+          Jump bb3(v6, v7)
+        bb3(v9:BasicObject, v10:BasicObject):
+          v14:StringExact[VALUE(0x1008)] = Const Value(VALUE(0x1008))
+          CondBranchHasType v10, String, bb4(), bb5()
+        bb4():
+          v19:String = RefineType v10, String
+          Jump bb6(v19)
+        bb5():
+          v23:NotString = RefineType v10, NotString
+          v24:BasicObject = Send v23, :to_s # SendFallbackReason: Send: polymorphic call site
+          Jump bb6(v24)
+        bb6(v26:BasicObject):
+          PatchPoint NoEPEscape(test)
+          CondBranchHasType v26, String, bb9(), bb10()
+        bb9():
+          v31:String = RefineType v26, String
+          Jump bb11(v31)
+        bb10():
+          v33:StringExact = AnyToString v10
+          Jump bb11(v33)
+        bb11(v35:String):
+          v37:StringExact[VALUE(0x1010)] = Const Value(VALUE(0x1010))
+          v39:StringExact = StringConcat v14, v35, v37
+          PatchPoint NoEPEscape(test)
+          CheckInterrupts
+          Return v39
+        ");
+    }
+
+    #[test]
     fn test_objtostring_guard_failure_keeps_fixnum_to_string() {
         set_num_exits_until_invalidate(1);
         eval(r##"
@@ -10751,7 +10812,7 @@ mod hir_opt_tests {
           Jump bb3(v6, v7)
         bb3(v9:BasicObject, v10:BasicObject):
           v14:StringExact[VALUE(0x1008)] = Const Value(VALUE(0x1008))
-          v18:ClassSubclass[class_exact:#<Class:ObjToStringCustom>] = GuardType v10, ClassSubclass[class_exact:#<Class:ObjToStringCustom>]
+          v18:ClassSubclass[class_exact:#<Class:ObjToStringCustom>] = GuardType v10, ClassSubclass[class_exact:#<Class:ObjToStringCustom>] recompile
           PatchPoint MethodRedefined(#<Class:ObjToStringCustom>@0x1010, to_s@0x1018, cme:0x1020)
           PushInlineFrame :to_s, v18 (0x1048), num_args=0
           v46:StringExact[VALUE(0x1068)] = Const Value(VALUE(0x1068))
@@ -16134,7 +16195,7 @@ mod hir_opt_tests {
         bb3(v9:BasicObject, v10:BasicObject):
           v14:StringExact[VALUE(0x1008)] = Const Value(VALUE(0x1008))
           PatchPoint MethodRedefined(Integer@0x1010, to_s@0x1018, cme:0x1020)
-          v20:Fixnum = GuardType v10, Fixnum
+          v20:Fixnum = GuardType v10, Fixnum recompile
           v21:StringExact = FixnumToString v20
           PatchPoint NoEPEscape(test)
           v32:StringExact = StringConcat v14, v21

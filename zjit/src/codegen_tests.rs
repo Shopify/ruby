@@ -10030,6 +10030,27 @@ fn test_objtostring_profiled_nonstring_guard_exits_when_string() {
 }
 
 #[test]
+fn test_objtostring_nonstring_recompiles_and_stops_exiting() {
+    crate::options::enable_zjit_stats();
+    set_num_exits_until_invalidate(1);
+    assert_snapshot!(inspect(r##"
+        class ModA; end
+        class ModB; end
+        class ModC; end
+        def test(a) = "#{a} query"
+        test(ModA)
+        test(ModA)
+        test(ModB)
+        test(ModB)
+        test(ModB)
+        before = RubyVM::ZJIT.stats[:exit_guard_type_failure]
+        res = 5.times.map { test(ModC) }
+        after = RubyVM::ZJIT.stats[:exit_guard_type_failure]
+        [res.first, after - before]
+    "##), @r#"["ModC query", 0]"#);
+}
+
+#[test]
 fn test_string_bytesize_with_guard() {
     assert_snapshot!(inspect("
         def test(str)
