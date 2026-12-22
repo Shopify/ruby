@@ -60,6 +60,46 @@ pub extern "C" fn rb_zjit_profile_insn(bare_opcode: u32, ec: EcPtr) {
     });
 }
 
+/// Return true if `bare_opcode` is profiled by `profile_insn_sample`.
+pub fn is_profileable_opcode(bare_opcode: ruby_vminsn_type) -> bool {
+    matches!(
+        bare_opcode,
+        YARVINSN_opt_nil_p
+            | YARVINSN_opt_plus
+            | YARVINSN_opt_minus
+            | YARVINSN_opt_mult
+            | YARVINSN_opt_div
+            | YARVINSN_opt_mod
+            | YARVINSN_opt_eq
+            | YARVINSN_opt_neq
+            | YARVINSN_opt_lt
+            | YARVINSN_opt_le
+            | YARVINSN_opt_gt
+            | YARVINSN_opt_ge
+            | YARVINSN_opt_and
+            | YARVINSN_opt_or
+            | YARVINSN_opt_empty_p
+            | YARVINSN_opt_aref
+            | YARVINSN_newrange
+            | YARVINSN_opt_ltlt
+            | YARVINSN_opt_aset
+            | YARVINSN_opt_not
+            | YARVINSN_getinstancevariable
+            | YARVINSN_setinstancevariable
+            | YARVINSN_definedivar
+            | YARVINSN_opt_regexpmatch2
+            | YARVINSN_objtostring
+            | YARVINSN_opt_length
+            | YARVINSN_opt_size
+            | YARVINSN_opt_succ
+            | YARVINSN_expandarray
+            | YARVINSN_invokeblock
+            | YARVINSN_invokesuper
+            | YARVINSN_opt_send_without_block
+            | YARVINSN_send
+    )
+}
+
 /// Profile a YARV instruction
 fn profile_insn_sample(
     bare_opcode: ruby_vminsn_type,
@@ -491,6 +531,11 @@ impl IseqProfile {
             super_cme: HashMap::new(),
             splat_lengths: HashMap::new(),
         }
+    }
+
+    /// Return true if no profile samples have been collected for this ISEQ.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty() && self.super_cme.is_empty() && self.splat_lengths.is_empty()
     }
 
     /// Get or create a mutable profile entry for the given instruction index.

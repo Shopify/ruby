@@ -29029,6 +29029,58 @@ mod hir_opt_tests {
     }
 
     #[test]
+    fn test_dont_inline_unprofiled_callee() {
+        set_call_threshold(10);
+        eval("
+            class UnprofiledBox
+              def initialize(x) = @x = x
+              def get_x = @x
+            end
+            def test(b, flag) = flag ? b.get_x : 0
+            b = UnprofiledBox.new(42)
+            4.times { test(b, false) }
+            test(b, true)
+            5.times { test(b, false) }
+        ");
+        let counters = crate::state::ZJITState::get_counters();
+        let before = counters.inline_reject_not_profiled;
+        let result = hir_string_with_inlining("test");
+        assert!(counters.inline_reject_not_profiled > before);
+        assert_snapshot!(result, @"
+        fn test@<compiled>:6:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :b@0x1000
+          v4:BasicObject = LoadField v2, :flag@0x1001
+          Jump bb3(v1, v3, v4)
+        bb2():
+          EntryPoint JIT(0)
+          v7:BasicObject = LoadArg :self@0
+          v8:BasicObject = LoadArg :b@1
+          v9:BasicObject = LoadArg :flag@2
+          Jump bb3(v7, v8, v9)
+        bb3(v11:BasicObject, v12:BasicObject, v13:BasicObject):
+          v18:Falsy = RefineType v13, Falsy
+          CondBranchTest v13, bb5(), bb4()
+        bb5():
+          v20:Truthy = RefineType v13, Truthy
+          PatchPoint NoSingletonClass(UnprofiledBox@0x1008)
+          PatchPoint MethodRedefined(UnprofiledBox@0x1008, get_x@0x1010, cme:0x1018)
+          v43:ObjectSubclass[class_exact:UnprofiledBox] = GuardType v12, ObjectSubclass[class_exact:UnprofiledBox] recompile
+          v44:BasicObject = SendDirect v43, 0x0, :get_x (0x1040)
+          PatchPoint NoEPEscape(test)
+          CheckInterrupts
+          Return v44
+        bb4():
+          v35:Fixnum[0] = Const Value(0)
+          CheckInterrupts
+          Return v35
+        ");
+    }
+
+    #[test]
     fn test_inline_method_with_invokesuper() {
         eval("
             class Parent

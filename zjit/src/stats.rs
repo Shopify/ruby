@@ -493,6 +493,7 @@ make_counters! {
     inline_reject_compile_failure,
     inline_reject_no_returns,
     inline_reject_budget_exceeded,
+    inline_reject_not_profiled,
 
     total_native_stack_bytes,
 }

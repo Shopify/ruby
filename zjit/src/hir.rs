@@ -6427,7 +6427,7 @@ impl Function {
     /// Decide whether an inlinable callee ISEQ is worth inlining into this
     /// function based on heuristics. `throw_targets` is the result of
     /// `inlined_block_throw_targets` for an inlined block, or None.
-    fn should_inline(&self, callee_iseq: IseqPtr, cme: *const rb_callable_method_entry_t, throw_targets: Option<&InlinedBlockThrowTargets>, insns_at_pass_start: usize) -> bool {
+    fn should_inline(&self, callee_iseq: IseqPtr, cme: *const rb_callable_method_entry_t, call_block: Option<BlockHandler>, throw_targets: Option<&InlinedBlockThrowTargets>, insns_at_pass_start: usize) -> bool {
         let threshold = get_option!(inline_threshold);
         if threshold == 0 {
             return false;
@@ -6484,6 +6484,20 @@ impl Function {
         if callee_size > threshold {
             incr_counter!(inline_reject_too_large);
             return false;
+        }
+
+        // Avoid inlining an unprofiled callee whose sends or ivars would emit NoProfile side exits.
+        if !unsafe { rb_zjit_iseq_profiling_started_p(callee_iseq) } {
+            let payload = get_or_create_iseq_payload(callee_iseq);
+            let has_literal_block = matches!(call_block, Some(BlockHandler::BlockIseq(_)));
+            if payload.profile.is_empty()
+                && payload.versions.is_empty()
+                && crate::codegen::iseq_any_insn(callee_iseq, |_pc, op| {
+                    (op != YARVINSN_invokeblock || !has_literal_block) && crate::profile::is_profileable_opcode(op)
+                }) {
+                incr_counter!(inline_reject_not_profiled);
+                return false;
+            }
         }
 
         true
@@ -6581,7 +6595,7 @@ impl Function {
                 // Apply the cheap optimization heuristics (size, budget, denylist)
                 // before can_inline's more expensive elibility checks. This allows
                 // oversized callees to bail out early. Both guards must pass.
-                if !self.should_inline(iseq, cme, throw_targets.as_ref(), insns_at_pass_start) || !Self::can_inline(iseq) {
+                if !self.should_inline(iseq, cme, call_block, throw_targets.as_ref(), insns_at_pass_start) || !Self::can_inline(iseq) {
                     search_start = send_pos + 1;
                     continue;
                 }

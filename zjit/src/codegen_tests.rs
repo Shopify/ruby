@@ -11050,6 +11050,30 @@ fn test_function_stub_links_compiled_callee_when_full() {
 }
 
 #[test]
+fn test_unprofiled_callee_not_inlined_avoids_no_profile_exit() {
+    set_call_threshold(10);
+    set_num_exits_until_invalidate(1);
+    crate::options::enable_zjit_stats();
+    assert_snapshot!(inspect("
+        class UnprofiledBox
+          def initialize(x) = @x = x
+          def get_x = @x
+        end
+        def test(b, flag) = flag ? b.get_x : 0
+        b = UnprofiledBox.new(42)
+        4.times { test(b, false) }
+        test(b, true)
+        5.times { test(b, false) }
+        before = RubyVM::ZJIT.stats[:exit_no_profile_getivar]
+        res = 15.times.map { test(b, true) }.last
+        after = RubyVM::ZJIT.stats[:exit_no_profile_getivar]
+        [res, after - before]
+    "), @"[42, 0]");
+    let iseq = get_method_iseq("self", "test");
+    assert_eq!(1, get_or_create_iseq_payload(iseq).versions.len());
+}
+
+#[test]
 fn test_optional_arguments_side_exit() {
     assert_snapshot!(inspect("
         def test(a = (def foo = nil)) = a

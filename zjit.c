@@ -227,6 +227,15 @@ rb_zjit_iseq_has_profiled_enough(const rb_iseq_t *iseq)
     return jit_data->entry_calls >= rb_zjit_call_threshold;
 }
 
+// Return true if the ISEQ has entered its profiling window (or profiling is disabled).
+bool
+rb_zjit_iseq_profiling_started_p(const rb_iseq_t *iseq)
+{
+    if (rb_zjit_profile_threshold == 0) return true;
+    struct rb_iseq_jit_data *jit_data = rb_iseq_jit_data(iseq);
+    return jit_data != NULL && jit_data->entry_calls >= rb_zjit_profile_threshold;
+}
+
 // Convert a given ISEQ's ZJIT instructions to bare instructions
 void
 rb_zjit_profile_disable(const rb_iseq_t *iseq)
