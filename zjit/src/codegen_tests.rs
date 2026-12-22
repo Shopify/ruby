@@ -11019,6 +11019,37 @@ fn test_keep_version_invalidated_after_code_region_is_full() {
 }
 
 #[test]
+fn test_function_stub_links_compiled_callee_when_full() {
+    set_inline_threshold(0);
+    set_call_threshold(2);
+    crate::options::enable_zjit_stats();
+    eval("
+        def callee(x) = x + 1
+        def caller(flag, x)
+          flag ? callee(x) : 0
+        end
+        caller(true, 1)
+        callee(1)
+        caller(false, 1)
+    ");
+    set_mem_bytes(crate::stats::total_mem_bytes());
+    eval("
+        def other = 1
+        other; other
+    ");
+    assert!(crate::state::ZJITState::get_code_block().has_dropped_bytes());
+
+    assert_snapshot!(inspect("
+        before_exits = RubyVM::ZJIT.stats[:side_exit_count]
+        before_oom = RubyVM::ZJIT.stats[:compile_error_out_of_memory]
+        res = 5.times.map { caller(true, 41) }.last
+        after_exits = RubyVM::ZJIT.stats[:side_exit_count]
+        after_oom = RubyVM::ZJIT.stats[:compile_error_out_of_memory]
+        [res, after_exits - before_exits, after_oom - before_oom]
+    "), @"[42, 0, 0]");
+}
+
+#[test]
 fn test_optional_arguments_side_exit() {
     assert_snapshot!(inspect("
         def test(a = (def foo = nil)) = a

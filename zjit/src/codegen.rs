@@ -4235,6 +4235,17 @@ c_callable! {
             payload.self_is_heap_object = !cme.is_null()
                 && iseq_self_is_heap_object(iseq, unsafe { (*cme).owner });
             let last_status = payload.versions.last().map(|version| &unsafe { version.as_ref() }.status);
+            if !native_stack_full {
+                if let Some(IseqStatus::Compiled(code_ptrs)) = last_status {
+                    let jit_entry_ptr = code_ptrs.jit_entry_ptrs[iseq_call.jit_entry_idx.to_usize()];
+                    link_iseq_call(cb, &iseq_call, jit_entry_ptr);
+                    if let Some(version) = payload.versions.last_mut() {
+                        unsafe { version.as_mut() }.incoming.push(iseq_call);
+                    }
+                    cb.mark_all_executable();
+                    return jit_entry_ptr.raw_ptr(cb);
+                }
+            }
             let compile_error = match last_status {
                 Some(IseqStatus::CantCompile(err)) => Some(err),
                 _ if !can_start_compile() => Some(&CompileError::OutOfMemory),
@@ -4283,12 +4294,12 @@ c_callable! {
         // Disabling GC would finish any lazy sweep here.
         with_vm_lock_no_gc_disable(src_loc!(), || {
             let payload = get_iseq_payload_ptr(unsafe { &*(iseq_call_ptr as *const IseqCall) }.iseq.get());
-            let cant_compile = !payload.is_null() && matches!(
+            let skip_compile = !payload.is_null() && matches!(
                 unsafe { &*payload }.versions.last().map(|version| &unsafe { version.as_ref() }.status),
-                Some(IseqStatus::CantCompile(_)));
+                Some(IseqStatus::CantCompile(_) | IseqStatus::Compiled(_)));
 
-            // If we know we can't compile the ISEQ, call stub_hit() without disabling GC.
-            if cant_compile || ZJITState::get_code_block().has_dropped_bytes() {
+            // If we don't need to compile the ISEQ, call stub_hit() without disabling GC.
+            if skip_compile || ZJITState::get_code_block().has_dropped_bytes() {
                 #[cfg(debug_assertions)]
                 let gc_count = unsafe { rb_gc_count() };
                 let code_ptr = stub_hit();
@@ -4308,6 +4319,18 @@ c_callable! {
     }
 }
 
+/// Patch a direct JIT-to-JIT call site to jump directly to a compiled callee entry
+fn link_iseq_call(cb: &mut CodeBlock, iseq_call: &IseqCallRef, jit_entry_ptr: CodePtr) {
+    let code_addr = jit_entry_ptr.raw_ptr(cb);
+    let iseq = iseq_call.iseq.get();
+    trace_compile_phase("compile_stub", || {
+        iseq_call.regenerate(cb, |asm| {
+            asm_comment!(asm, "call compiled function: {}", iseq_get_location(iseq, 0));
+            asm.ccall_into(C_RET_OPND, code_addr, vec![]);
+        });
+    });
+}
+
 /// Compile an ISEQ for a function stub
 fn function_stub_hit_body(cb: &mut CodeBlock, iseq_call: &IseqCallRef) -> Result<CodePtr, CompileError> {
     // Compile the stubbed ISEQ
@@ -4320,14 +4343,7 @@ fn function_stub_hit_body(cb: &mut CodeBlock, iseq_call: &IseqCallRef) -> Result
 
     // Update the stub to call the code pointer
     let jit_entry_ptr = jit_entry_ptrs[iseq_call.jit_entry_idx.to_usize()];
-    let code_addr = jit_entry_ptr.raw_ptr(cb);
-    let iseq = iseq_call.iseq.get();
-    trace_compile_phase("compile_stub", || {
-        iseq_call.regenerate(cb, |asm| {
-            asm_comment!(asm, "call compiled function: {}", iseq_get_location(iseq, 0));
-            asm.ccall_into(C_RET_OPND, code_addr, vec![]);
-        });
-    });
+    link_iseq_call(cb, iseq_call, jit_entry_ptr);
 
     Ok(jit_entry_ptr)
 }
