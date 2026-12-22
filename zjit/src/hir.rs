@@ -5432,7 +5432,11 @@ impl Function {
                     self.count_complex_call_features(block, insn_id, flags, state);
                     return Err(ComplexArgPass);
                 }
-                let block_arg_profiled_type = self.profiled_type_of_at(block_arg, state);
+                let block_arg_profiled_type = if self.policy.no_side_exits {
+                    None
+                } else {
+                    self.profiled_type_of_at(block_arg, state)
+                };
                 let profiled_nil = block_arg_profiled_type.map_or(false, |pt| pt.is_nil());
                 if forward_block_specval {
                     // Emitted by emit_block_specval() right before the call, after every check that may give up
@@ -5917,6 +5921,88 @@ impl Function {
         crate::stats::trace_compile_phase("infer_types", || self.infer_types());
     }
 
+    // Specialize a profiled send on the final version using CondBranchHasType and a dynamic
+    // Send fallback instead of a GuardType that can never recompile.
+    fn try_specialize_send_without_side_exit(
+        &mut self,
+        block: BlockId,
+        insn_id: InsnId,
+        recv: InsnId,
+        klass: VALUE,
+        profiled_type: ProfiledType,
+    ) -> Result<BlockId, SendFallbackReason> {
+        let expected = Type::from_profiled_type(profiled_type);
+        let (cd, send_block, args, caller_splat_length, state) = match self.resolve(insn_id).insn(self) {
+            &Insn::Send { cd, block, ref args, caller_splat_length, state, .. } => {
+                (cd, block, args.clone(), caller_splat_length, state)
+            }
+            insn => panic!("Expected Send instruction, got {insn:?}"),
+        };
+        let insn_idx = self.blocks[block].insn_idx;
+        let pre_insns_len = self.insns.len();
+        let pre_insn_types_len = self.insn_types.len();
+        let pre_blocks_len = self.blocks.len();
+
+        let fast_block = self.new_block(insn_idx);
+        let refined_recv = self.push_insn(fast_block, Insn::RefineType { val: recv, new_type: expected });
+        self.insn_types[refined_recv] = expected;
+        let fast_send = self.new_insn(Insn::Send {
+            recv: refined_recv,
+            cd,
+            block: send_block,
+            args: args.clone(),
+            caller_splat_length,
+            state,
+            reason: SendPolymorphicFallback,
+        });
+        self.insn_types[fast_send] = self.type_of(insn_id);
+
+        match self.type_specialize_send(fast_block, fast_send, klass, Some(profiled_type)) {
+            Ok((fast_end, replacement)) => {
+                let fallback_block = self.new_block(insn_idx);
+                let join_block = self.new_block(insn_idx);
+                let join_param = self.push_insn(join_block, Insn::Param);
+                self.push_insn(block, Insn::CondBranchHasType(Box::new(CondBranchHasTypeData {
+                    val: recv,
+                    expected,
+                    if_true: BranchEdge { target: fast_block, args: vec![] },
+                    if_false: BranchEdge { target: fallback_block, args: vec![] },
+                })));
+                self.push_insn(fast_end, Insn::Jump(BranchEdge { target: join_block, args: vec![replacement] }));
+                let fallback_send = self.push_insn(fallback_block, Insn::Send {
+                    recv,
+                    cd,
+                    block: send_block,
+                    args,
+                    caller_splat_length,
+                    state,
+                    reason: SendPolymorphicFallback,
+                });
+                self.insn_types[fallback_send] = self.type_of(insn_id);
+                self.push_insn(fallback_block, Insn::Jump(BranchEdge { target: join_block, args: vec![fallback_send] }));
+                self.insn_types[join_param] = self.type_of(replacement).union(self.type_of(fallback_send));
+                self.make_equal_to(insn_id, join_param);
+                Ok(join_block)
+            }
+            Err(reason) => {
+                // Keep any Send fallback counters emitted into fast_block before rolling back.
+                let counters: Vec<Insn> = self.blocks[fast_block].insns.iter()
+                    .filter(|&&id| matches!(self.insns[id], Insn::IncrCounter { .. } | Insn::IncrCounterPtr { .. }))
+                    .map(|&id| self.insns[id].clone())
+                    .collect();
+                self.insns.truncate(pre_insns_len);
+                self.insn_types.truncate(pre_insn_types_len);
+                self.blocks.truncate(pre_blocks_len);
+                self.send_counters.retain(|&k, _| k.0.to_usize() < pre_insns_len);
+                for counter_insn in counters {
+                    let counter = self.push_insn(block, counter_insn);
+                    self.send_counters.insert(counter, insn_id);
+                }
+                Err(reason)
+            }
+        }
+    }
+
     /// Specialize the instructions in `blocks` that `filter` accepts. See [`Function::type_specialize`].
     fn type_specialize_blocks(&mut self, blocks: Vec<BlockId>, send_counters: &HashMap<InsnId, InsnId>, filter: impl Fn(&Self, &Insn) -> bool) {
         for mut block in blocks {
@@ -5937,28 +6023,56 @@ impl Function {
                     continue;
                 }
                 match resolved.insn(self) {
-                    &Insn::Send { recv, state, .. } => {
-                        let (klass, profiled_type) = match self.resolve_receiver_type(recv, self.type_of(recv), state) {
-                            ReceiverTypeResolution::StaticallyKnown { class } => (class, None),
-                            ReceiverTypeResolution::Monomorphic { profiled_type }
-                            | ReceiverTypeResolution::SkewedPolymorphic { profiled_type } => (profiled_type.class(), Some(profiled_type)),
-                            ReceiverTypeResolution::SkewedMegamorphic { .. }
-                            | ReceiverTypeResolution::Megamorphic => {
-                                self.set_dynamic_send_reason(insn_id, SendMegamorphic);
-                                self.push_insn_id(block, insn_id);
-                                continue;
+                    &Insn::Send { recv, state, reason, .. } => {
+                        let (klass, profiled_type) = if self.policy.no_side_exits && reason == SendPolymorphicFallback {
+                            // On the final version, a fallback arm already missed its profiled type
+                            // check, so only specialize it when the receiver's class is statically known.
+                            match self.type_of(recv).runtime_exact_ruby_class() {
+                                Some(class) => (class, None),
+                                None => {
+                                    self.push_insn_id(block, insn_id);
+                                    continue;
+                                }
                             }
-                            ReceiverTypeResolution::Polymorphic => {
-                                self.set_dynamic_send_reason(insn_id, SendPolymorphic);
-                                self.push_insn_id(block, insn_id);
-                                continue;
-                            }
-                            ReceiverTypeResolution::NoProfile => {
-                                self.set_dynamic_send_reason(insn_id, SendNoProfiles);
-                                self.push_insn_id(block, insn_id);
-                                continue;
+                        } else {
+                            match self.resolve_receiver_type(recv, self.type_of(recv), state) {
+                                ReceiverTypeResolution::StaticallyKnown { class } => (class, None),
+                                ReceiverTypeResolution::Monomorphic { profiled_type }
+                                | ReceiverTypeResolution::SkewedPolymorphic { profiled_type } => (profiled_type.class(), Some(profiled_type)),
+                                ReceiverTypeResolution::SkewedMegamorphic { .. }
+                                | ReceiverTypeResolution::Megamorphic => {
+                                    self.set_dynamic_send_reason(insn_id, SendMegamorphic);
+                                    self.push_insn_id(block, insn_id);
+                                    continue;
+                                }
+                                ReceiverTypeResolution::Polymorphic => {
+                                    self.set_dynamic_send_reason(insn_id, SendPolymorphic);
+                                    self.push_insn_id(block, insn_id);
+                                    continue;
+                                }
+                                ReceiverTypeResolution::NoProfile => {
+                                    self.set_dynamic_send_reason(insn_id, SendNoProfiles);
+                                    self.push_insn_id(block, insn_id);
+                                    continue;
+                                }
                             }
                         };
+                        if self.policy.no_side_exits {
+                            if let Some(profiled_type) = profiled_type {
+                                if !self.is_a(recv, Type::from_profiled_type(profiled_type)) {
+                                    match self.try_specialize_send_without_side_exit(block, insn_id, recv, klass, profiled_type) {
+                                        Ok(next_block) => {
+                                            block = next_block;
+                                        }
+                                        Err(reason) => {
+                                            self.set_dynamic_send_reason(insn_id, reason);
+                                            self.push_insn_id(block, insn_id);
+                                        }
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
                         match self.type_specialize_send(block, insn_id, klass, profiled_type) {
                             Ok((next_block, replacement)) => {
                                 block = next_block;

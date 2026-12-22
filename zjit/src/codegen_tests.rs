@@ -11074,6 +11074,34 @@ fn test_unprofiled_callee_not_inlined_avoids_no_profile_exit() {
 }
 
 #[test]
+fn test_final_version_monomorphic_send_avoids_guard_type_exit() {
+    set_max_versions(2);
+    set_inline_threshold(0);
+    set_num_exits_until_invalidate(1);
+    crate::options::enable_zjit_stats();
+    assert_snapshot!(inspect("
+        FINAL_SEND_CG = 10
+        class FinalSendA
+          def val = 1
+        end
+        class FinalSendB
+          def val = 2
+        end
+        def test(obj) = obj.val + FINAL_SEND_CG
+        a = FinalSendA.new
+        b = FinalSendB.new
+        test(a); test(a)
+        Object.send(:remove_const, :FINAL_SEND_CG)
+        FINAL_SEND_CG = 20
+        test(a); test(a)
+        before = RubyVM::ZJIT.stats[:exit_guard_type_failure]
+        res = 10.times.map { test(b) }.last
+        after = RubyVM::ZJIT.stats[:exit_guard_type_failure]
+        [res, after - before]
+    "), @"[22, 0]");
+}
+
+#[test]
 fn test_optional_arguments_side_exit() {
     assert_snapshot!(inspect("
         def test(a = (def foo = nil)) = a
