@@ -15705,7 +15705,7 @@ mod hir_opt_tests {
           PatchPoint MethodRedefined(Struct@0x1088, initialize@0x1038, cme:0x1090)
           v75:CPtr = GetEP 0
           v76:RubyValue = LoadField v75, :VM_ENV_DATA_INDEX_ME_CREF@0x10b8
-          v77:CallableMethodEntry[VALUE(0x1040)] = GuardBitEquals v76, Value(VALUE(0x1040))
+          v77:CallableMethodEntry[VALUE(0x1040)] = GuardBitEquals v76, Value(VALUE(0x1040)) recompile
           v78:RubyValue = LoadField v75, :VM_ENV_DATA_INDEX_SPECVAL@0x10b9
           v79:FalseClass = GuardBitEquals v78, Value(false) recompile
           v80:CUInt64 = LoadField v45, :RBASIC_FLAGS@0x10ba
@@ -17075,7 +17075,7 @@ mod hir_opt_tests {
           PatchPoint MethodRedefined(Array@0x1008, <<@0x1010, cme:0x1018)
           v25:CPtr = GetEP 0
           v26:RubyValue = LoadField v25, :VM_ENV_DATA_INDEX_ME_CREF@0x1040
-          v27:CallableMethodEntry[VALUE(0x1048)] = GuardBitEquals v26, Value(VALUE(0x1048))
+          v27:CallableMethodEntry[VALUE(0x1048)] = GuardBitEquals v26, Value(VALUE(0x1048)) recompile
           v28:RubyValue = LoadField v25, :VM_ENV_DATA_INDEX_SPECVAL@0x1050
           v29:FalseClass = GuardBitEquals v28, Value(false) recompile
           v30:Array = GuardType v9, Array recompile
@@ -17111,7 +17111,7 @@ mod hir_opt_tests {
           PatchPoint MethodRedefined(Array@0x1000, pop@0x1008, cme:0x1010)
           v18:CPtr = GetEP 0
           v19:RubyValue = LoadField v18, :VM_ENV_DATA_INDEX_ME_CREF@0x1038
-          v20:CallableMethodEntry[VALUE(0x1040)] = GuardBitEquals v19, Value(VALUE(0x1040))
+          v20:CallableMethodEntry[VALUE(0x1040)] = GuardBitEquals v19, Value(VALUE(0x1040)) recompile
           v21:RubyValue = LoadField v18, :VM_ENV_DATA_INDEX_SPECVAL@0x1048
           v22:FalseClass = GuardBitEquals v21, Value(false) recompile
           v23:Array = GuardType v6, Array recompile
@@ -17150,7 +17150,7 @@ mod hir_opt_tests {
           PatchPoint MethodRedefined(Array@0x1008, []@0x1010, cme:0x1018)
           v25:CPtr = GetEP 0
           v26:RubyValue = LoadField v25, :VM_ENV_DATA_INDEX_ME_CREF@0x1040
-          v27:CallableMethodEntry[VALUE(0x1048)] = GuardBitEquals v26, Value(VALUE(0x1048))
+          v27:CallableMethodEntry[VALUE(0x1048)] = GuardBitEquals v26, Value(VALUE(0x1048)) recompile
           v28:RubyValue = LoadField v25, :VM_ENV_DATA_INDEX_SPECVAL@0x1050
           v29:FalseClass = GuardBitEquals v28, Value(false) recompile
           v30:Array = GuardType v9, Array recompile
@@ -17191,7 +17191,7 @@ mod hir_opt_tests {
           PatchPoint MethodRedefined(Array@0x1008, []@0x1010, cme:0x1018)
           v25:CPtr = GetEP 0
           v26:RubyValue = LoadField v25, :VM_ENV_DATA_INDEX_ME_CREF@0x1040
-          v27:CallableMethodEntry[VALUE(0x1048)] = GuardBitEquals v26, Value(VALUE(0x1048))
+          v27:CallableMethodEntry[VALUE(0x1048)] = GuardBitEquals v26, Value(VALUE(0x1048)) recompile
           v28:RubyValue = LoadField v25, :VM_ENV_DATA_INDEX_SPECVAL@0x1050
           v29:FalseClass = GuardBitEquals v28, Value(false) recompile
           v30:BasicObject = CCallVariadic v9, :Array#[]@0x1051, v10
@@ -23160,7 +23160,7 @@ mod hir_opt_tests {
           PatchPoint MethodRedefined(SuperFwdBase@0x1008, run@0x1010, cme:0x1018)
           v29:CPtr = GetEP 0
           v30:RubyValue = LoadField v29, :VM_ENV_DATA_INDEX_ME_CREF@0x1040
-          v31:CallableMethodEntry[VALUE(0x1048)] = GuardBitEquals v30, Value(VALUE(0x1048))
+          v31:CallableMethodEntry[VALUE(0x1048)] = GuardBitEquals v30, Value(VALUE(0x1048)) recompile
           v32:RubyValue = LoadField v29, :VM_ENV_DATA_INDEX_SPECVAL@0x1050
           v33:FalseClass = GuardBitEquals v32, Value(false) recompile
           v34:BasicObject = SendDirect v11, 0x0, :run (0x1058), v12, v13
@@ -24822,7 +24822,7 @@ mod hir_opt_tests {
           PatchPoint MethodRedefined(A@0x1000, foo@0x1008, cme:0x1010)
           v18:CPtr = GetEP 0
           v19:RubyValue = LoadField v18, :VM_ENV_DATA_INDEX_ME_CREF@0x1038
-          v20:CallableMethodEntry[VALUE(0x1040)] = GuardBitEquals v19, Value(VALUE(0x1040))
+          v20:CallableMethodEntry[VALUE(0x1040)] = GuardBitEquals v19, Value(VALUE(0x1040)) recompile
           v21:RubyValue = LoadField v18, :VM_ENV_DATA_INDEX_SPECVAL@0x1048
           v22:FalseClass = GuardBitEquals v21, Value(false) recompile
           PushInlineFrame :foo, v6 (0x1050), num_args=0
@@ -24872,7 +24872,7 @@ mod hir_opt_tests {
           PatchPoint MethodRedefined(A@0x1000, foo@0x1008, cme:0x1010)
           v18:CPtr = GetEP 0
           v19:RubyValue = LoadField v18, :VM_ENV_DATA_INDEX_ME_CREF@0x1038
-          v20:CallableMethodEntry[VALUE(0x1040)] = GuardBitEquals v19, Value(VALUE(0x1040))
+          v20:CallableMethodEntry[VALUE(0x1040)] = GuardBitEquals v19, Value(VALUE(0x1040)) recompile
           v21:ClassSubclass[A@0x1000] = Const Value(VALUE(0x1000))
           v22:BoolExact = IsA v6, v21
           v23:TrueClass = GuardType v22, TrueClass
@@ -24919,7 +24919,7 @@ mod hir_opt_tests {
           PatchPoint MethodRedefined(Hash@0x1000, size@0x1008, cme:0x1010)
           v18:CPtr = GetEP 0
           v19:RubyValue = LoadField v18, :VM_ENV_DATA_INDEX_ME_CREF@0x1038
-          v20:CallableMethodEntry[VALUE(0x1040)] = GuardBitEquals v19, Value(VALUE(0x1040))
+          v20:CallableMethodEntry[VALUE(0x1040)] = GuardBitEquals v19, Value(VALUE(0x1040)) recompile
           v21:ClassSubclass[Hash@0x1000] = Const Value(VALUE(0x1000))
           v22:BoolExact = IsA v6, v21
           v23:TrueClass = GuardType v22, TrueClass
@@ -24969,7 +24969,7 @@ mod hir_opt_tests {
           PatchPoint MethodRedefined(Unknown@0x1000, foo@0x1008, cme:0x1010)
           v18:CPtr = GetEP 0
           v19:RubyValue = LoadField v18, :VM_ENV_DATA_INDEX_ME_CREF@0x1038
-          v20:CallableMethodEntry[VALUE(0x1040)] = GuardBitEquals v19, Value(VALUE(0x1040))
+          v20:CallableMethodEntry[VALUE(0x1040)] = GuardBitEquals v19, Value(VALUE(0x1040)) recompile
           v21:RubyValue = LoadField v18, :VM_ENV_DATA_INDEX_SPECVAL@0x1048
           v22:FalseClass = GuardBitEquals v21, Value(false) recompile
           PushInlineFrame :foo, v6 (0x1050), num_args=0
@@ -25028,7 +25028,7 @@ mod hir_opt_tests {
           PatchPoint MethodRedefined(A@0x1060, foo@0x1010, cme:0x1068)
           v42:CPtr = GetEP 0
           v43:RubyValue = LoadField v42, :VM_ENV_DATA_INDEX_ME_CREF@0x1090
-          v44:CallableMethodEntry[VALUE(0x1018)] = GuardBitEquals v43, Value(VALUE(0x1018))
+          v44:CallableMethodEntry[VALUE(0x1018)] = GuardBitEquals v43, Value(VALUE(0x1018)) recompile
           v48:RubyValue = LoadField v42, :VM_ENV_DATA_INDEX_SPECVAL@0x1091
           v49:FalseClass = GuardBitEquals v48, Value(false) recompile
           PushInlineFrame :foo, v25 (0x1098), num_args=0
@@ -25146,7 +25146,7 @@ mod hir_opt_tests {
           PatchPoint MethodRedefined(A@0x1008, foo@0x1010, cme:0x1018)
           v30:CPtr = GetEP 0
           v31:RubyValue = LoadField v30, :VM_ENV_DATA_INDEX_ME_CREF@0x1040
-          v32:CallableMethodEntry[VALUE(0x1048)] = GuardBitEquals v31, Value(VALUE(0x1048))
+          v32:CallableMethodEntry[VALUE(0x1048)] = GuardBitEquals v31, Value(VALUE(0x1048)) recompile
           v33:RubyValue = LoadField v30, :VM_ENV_DATA_INDEX_SPECVAL@0x1050
           v34:FalseClass = GuardBitEquals v33, Value(false) recompile
           PushInlineFrame :foo, v9 (0x1058), num_args=1
@@ -25278,7 +25278,7 @@ mod hir_opt_tests {
           PatchPoint MethodRedefined(Hash@0x1000, size@0x1008, cme:0x1010)
           v18:CPtr = GetEP 0
           v19:RubyValue = LoadField v18, :VM_ENV_DATA_INDEX_ME_CREF@0x1038
-          v20:CallableMethodEntry[VALUE(0x1040)] = GuardBitEquals v19, Value(VALUE(0x1040))
+          v20:CallableMethodEntry[VALUE(0x1040)] = GuardBitEquals v19, Value(VALUE(0x1040)) recompile
           v21:RubyValue = LoadField v18, :VM_ENV_DATA_INDEX_SPECVAL@0x1048
           v22:FalseClass = GuardBitEquals v21, Value(false) recompile
           v23:Fixnum = CCall v6, :Hash#size@0x1049
@@ -25316,7 +25316,7 @@ mod hir_opt_tests {
           PatchPoint MethodRedefined(Array@0x1000, reverse@0x1008, cme:0x1010)
           v18:CPtr = GetEP 0
           v19:RubyValue = LoadField v18, :VM_ENV_DATA_INDEX_ME_CREF@0x1038
-          v20:CallableMethodEntry[VALUE(0x1040)] = GuardBitEquals v19, Value(VALUE(0x1040))
+          v20:CallableMethodEntry[VALUE(0x1040)] = GuardBitEquals v19, Value(VALUE(0x1040)) recompile
           v21:RubyValue = LoadField v18, :VM_ENV_DATA_INDEX_SPECVAL@0x1048
           v22:FalseClass = GuardBitEquals v21, Value(false) recompile
           v23:ArrayExact = CCallWithFrame v6, :Array#reverse@0x1049
@@ -25369,7 +25369,7 @@ mod hir_opt_tests {
           PatchPoint MethodRedefined(Array@0x1008, join@0x1010, cme:0x1018)
           v40:CPtr = GetEP 0
           v41:RubyValue = LoadField v40, :VM_ENV_DATA_INDEX_ME_CREF@0x1040
-          v42:CallableMethodEntry[VALUE(0x1048)] = GuardBitEquals v41, Value(VALUE(0x1048))
+          v42:CallableMethodEntry[VALUE(0x1048)] = GuardBitEquals v41, Value(VALUE(0x1048)) recompile
           v43:RubyValue = LoadField v40, :VM_ENV_DATA_INDEX_SPECVAL@0x1050
           v44:FalseClass = GuardBitEquals v43, Value(false) recompile
           v45:StringExact = CCallVariadic v24, :Array#join@0x1051, v25
@@ -25409,7 +25409,7 @@ mod hir_opt_tests {
           PatchPoint MethodRedefined(Array@0x1000, reverse@0x1008, cme:0x1010)
           v21:CPtr = GetEP 0
           v22:RubyValue = LoadField v21, :VM_ENV_DATA_INDEX_ME_CREF@0x1038
-          v23:CallableMethodEntry[VALUE(0x1040)] = GuardBitEquals v22, Value(VALUE(0x1040))
+          v23:CallableMethodEntry[VALUE(0x1040)] = GuardBitEquals v22, Value(VALUE(0x1040)) recompile
           v24:RubyValue = LoadField v21, :VM_ENV_DATA_INDEX_SPECVAL@0x1048
           v25:FalseClass = GuardBitEquals v24, Value(false) recompile
           CheckInterrupts
@@ -25442,7 +25442,7 @@ mod hir_opt_tests {
           PatchPoint MethodRedefined(BasicObject@0x1000, initialize@0x1008, cme:0x1010)
           v18:CPtr = GetEP 0
           v19:RubyValue = LoadField v18, :VM_ENV_DATA_INDEX_ME_CREF@0x1038
-          v20:CallableMethodEntry[VALUE(0x1040)] = GuardBitEquals v19, Value(VALUE(0x1040))
+          v20:CallableMethodEntry[VALUE(0x1040)] = GuardBitEquals v19, Value(VALUE(0x1040)) recompile
           v21:RubyValue = LoadField v18, :VM_ENV_DATA_INDEX_SPECVAL@0x1048
           v22:FalseClass = GuardBitEquals v21, Value(false) recompile
           v23:NilClass = Const Value(nil)
@@ -25500,7 +25500,7 @@ mod hir_opt_tests {
           PatchPoint MethodRedefined(String@0x1008, byteindex@0x1010, cme:0x1018)
           v46:CPtr = GetEP 0
           v47:RubyValue = LoadField v46, :VM_ENV_DATA_INDEX_ME_CREF@0x1040
-          v48:CallableMethodEntry[VALUE(0x1048)] = GuardBitEquals v47, Value(VALUE(0x1048))
+          v48:CallableMethodEntry[VALUE(0x1048)] = GuardBitEquals v47, Value(VALUE(0x1048)) recompile
           v49:RubyValue = LoadField v46, :VM_ENV_DATA_INDEX_SPECVAL@0x1050
           v50:FalseClass = GuardBitEquals v49, Value(false) recompile
           v51:BasicObject = CCallVariadic v28, :String#byteindex@0x1051, v29, v30
@@ -25545,7 +25545,7 @@ mod hir_opt_tests {
           PatchPoint MethodRedefined(A@0x1008, foo=@0x1010, cme:0x1018)
           v25:CPtr = GetEP 0
           v26:RubyValue = LoadField v25, :VM_ENV_DATA_INDEX_ME_CREF@0x1040
-          v27:CallableMethodEntry[VALUE(0x1048)] = GuardBitEquals v26, Value(VALUE(0x1048))
+          v27:CallableMethodEntry[VALUE(0x1048)] = GuardBitEquals v26, Value(VALUE(0x1048)) recompile
           v28:RubyValue = LoadField v25, :VM_ENV_DATA_INDEX_SPECVAL@0x1050
           v29:FalseClass = GuardBitEquals v28, Value(false) recompile
           v31:CShape = LoadField v9, :shape_id@0x1051
@@ -25557,6 +25557,49 @@ mod hir_opt_tests {
           PatchPoint NoEPEscape(foo=)
           CheckInterrupts
           Return v10
+        ");
+    }
+
+    #[test]
+    fn test_invokesuper_guard_failure_recompiles() {
+        set_num_exits_until_invalidate(1);
+        set_inline_threshold(0);
+        eval("
+            module SuperMixin
+              def cast(x) = super(x)
+            end
+            class SuperBase
+              def cast(x) = x + 1
+            end
+            class SuperSubA < SuperBase
+              include SuperMixin
+            end
+            class SuperSubB < SuperBase
+              include SuperMixin
+            end
+            a = SuperSubA.new
+            b = SuperSubB.new
+            a.cast(1); a.cast(1)
+            b.cast(2); b.cast(2); b.cast(2)
+        ");
+        assert_snapshot!(hir_string_proc("SuperSubA.new.method(:cast)"), @"
+        fn cast@<compiled>:3:
+        bb1():
+          EntryPoint interpreter
+          v1:BasicObject = LoadSelf
+          v2:CPtr = LoadSP
+          v3:BasicObject = LoadField v2, :x@0x1000
+          Jump bb3(v1, v3)
+        bb2():
+          EntryPoint JIT(0)
+          v6:BasicObject = LoadArg :self@0
+          v7:BasicObject = LoadArg :x@1
+          Jump bb3(v6, v7)
+        bb3(v9:BasicObject, v10:BasicObject):
+          v16:BasicObject = InvokeSuper v9, 0x1008, v10 # SendFallbackReason: super: polymorphic call site
+          PatchPoint NoEPEscape(cast)
+          CheckInterrupts
+          Return v16
         ");
     }
 
@@ -29321,7 +29364,7 @@ mod hir_opt_tests {
           PatchPoint MethodRedefined(Parent@0x1060, greet@0x1010, cme:0x1068)
           v48:CPtr = GetEP 0
           v49:RubyValue = LoadField v48, :VM_ENV_DATA_INDEX_ME_CREF@0x1090
-          v50:CallableMethodEntry[VALUE(0x1018)] = GuardBitEquals v49, Value(VALUE(0x1018))
+          v50:CallableMethodEntry[VALUE(0x1018)] = GuardBitEquals v49, Value(VALUE(0x1018)) recompile
           v51:RubyValue = LoadField v48, :VM_ENV_DATA_INDEX_SPECVAL@0x1091
           v52:FalseClass = GuardBitEquals v51, Value(false) recompile
           PushInlineFrame :greet, v25 (0x1098), num_args=0

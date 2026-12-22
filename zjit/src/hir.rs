@@ -6188,7 +6188,13 @@ impl Function {
                             // Load ep[VM_ENV_DATA_INDEX_ME_CREF]
                             let method_entry = fun.load_field(block, lep, FieldName::VM_ENV_DATA_INDEX_ME_CREF, SIZEOF_VALUE_I32 * VM_ENV_DATA_INDEX_ME_CREF, types::RubyValue);
                             // Guard that it matches the expected CME
-                            fun.push_insn(block, Insn::GuardBitEquals { val: method_entry, expected: Const::Value(current_cme.into()), reason: Box::new(SideExitReason::GuardSuperMethodEntry), state, recompile: None });
+                            fun.push_insn(block, Insn::GuardBitEquals {
+                                val: method_entry,
+                                expected: Const::Value(current_cme.into()),
+                                reason: Box::new(SideExitReason::GuardSuperMethodEntry),
+                                state,
+                                recompile: Some(Recompile),
+                            });
 
                             // The is-a checks on `self` from vm_search_super_method(). The
                             // interpreter raises on failure. These fold away when the type of
@@ -6207,6 +6213,13 @@ impl Function {
                                 state,
                                 recompile: Some(Recompile),
                             });
+                        }
+
+                        // Don't emit speculative super guards on the final version.
+                        if self.policy.no_side_exits {
+                            self.push_insn_id(block, insn_id);
+                            self.set_dynamic_send_reason(insn_id, SuperPolymorphic);
+                            continue;
                         }
 
                         // Don't handle calls with literal blocks (e.g., super { ... })

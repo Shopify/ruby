@@ -11102,6 +11102,35 @@ fn test_final_version_monomorphic_send_avoids_guard_type_exit() {
 }
 
 #[test]
+fn test_invokesuper_cme_guard_recompiles_and_stops_exiting() {
+    set_num_exits_until_invalidate(1);
+    set_inline_threshold(0);
+    crate::options::enable_zjit_stats();
+    assert_snapshot!(inspect("
+        module SuperMixin
+          def cast(x) = super(x)
+        end
+        class SuperBase
+          def cast(x) = x + 1
+        end
+        class SuperSubA < SuperBase
+          include SuperMixin
+        end
+        class SuperSubB < SuperBase
+          include SuperMixin
+        end
+        a = SuperSubA.new
+        b = SuperSubB.new
+        a.cast(1); a.cast(1)
+        b.cast(2); b.cast(2); b.cast(2)
+        before = RubyVM::ZJIT.stats[:exit_guard_super_method_entry]
+        res = 10.times.map { b.cast(41) }.last
+        after = RubyVM::ZJIT.stats[:exit_guard_super_method_entry]
+        [res, after - before]
+    "), @"[42, 0]");
+}
+
+#[test]
 fn test_optional_arguments_side_exit() {
     assert_snapshot!(inspect("
         def test(a = (def foo = nil)) = a
