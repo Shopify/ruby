@@ -143,8 +143,8 @@ ZJIT options:
                   Number of calls to trigger JIT (default: 30).
   --zjit-num-profiles=num
                   Number of profiled calls before JIT (default: 5).
-  --zjit-stats[=quiet]
-                  Enable collecting ZJIT statistics (=quiet to suppress output).
+  --zjit-stats-quiet
+                  Enable collecting ZJIT statistics (without printing them on exit).
   --zjit-disable  Disable ZJIT for lazily enabling it with RubyVM::ZJIT.enable.
   --zjit-perf[=iseq|hir]
                   Dump symbols for Linux perf /tmp/perf-{}.map (default: iseq).
@@ -324,7 +324,7 @@ Run with basic statistics printed on exit:
 Collect stats without printing (access via `RubyVM::ZJIT.stats` in Ruby):
 
 ```bash
-./miniruby --zjit-stats=quiet script.rb
+./miniruby --zjit-stats-quiet script.rb
 ```
 
 Dump stats to a file. Name the file with a `.json` extension to write the
