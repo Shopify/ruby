@@ -324,7 +324,7 @@ Run with basic statistics printed on exit:
 Collect stats without printing (access via `RubyVM::ZJIT.stats` in Ruby):
 
 ```bash
-./miniruby --zjit-stats=quiet script.rb
+./miniruby --zjit-stats script.rb
 ```
 
 Dump stats to a file. Name the file with a `.json` extension to write the
